@@ -76,6 +76,7 @@ int main(void)
     /* the command frame */
     struct { uint16_t v; bool t; uint16_t want; } fr[] = {
         { 0,    false, 0x000F },
+        { 13,   true,  0x01B5 },        /* EDT on: telemetry bit set */
         { 48,   false, (uint16_t)((48 << 5) | (~((48 << 1) ^ ((48 << 1) >> 4) ^ ((48 << 1) >> 8)) & 0xF)) },
         { 2047, false, (uint16_t)((2047 << 5) | (~((2047 << 1) ^ ((2047 << 1) >> 4) ^ ((2047 << 1) >> 8)) & 0xF)) },
     };

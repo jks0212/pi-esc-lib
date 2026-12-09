@@ -35,11 +35,13 @@
  *   DMA channel nothing else drives (smi_hw.h).
  *   - Pins are GPIO 8-25 (SMI data lines). Analog steps are finest on
  *     GPIO 8-15.
- *   - Nothing repeats on its own. Every apply/arm/stop puts exactly one frame
- *     on the wire, so the caller has to keep calling esc_proto_apply() at its
- *     control rate, also while idle. An ESC that stops seeing frames stops
- *     the motor. An analog frame ends right after its longest pulse, so the
- *     time low between pulses is whatever the caller leaves.
+ *   - Nothing repeats on its own. Every apply/arm/stop/command puts exactly
+ *     one frame on the wire, so the caller has to keep calling
+ *     esc_proto_apply() at its control rate, also while idle. An ESC that
+ *     stops seeing frames stops the motor. An analog frame ends right after
+ *     its longest pulse, so the time low between pulses is whatever the
+ *     caller leaves. esc_proto_edt() and esc_proto_deinit() are the
+ *     exceptions: they send a run of frames themselves, and sleep.
  */
 
 #ifndef ESC_H
@@ -118,6 +120,35 @@ int esc_proto_arm(EscProtoCtx *ctx);
 /* Send one stop frame. The buffered values are kept. */
 int esc_proto_stop(EscProtoCtx *ctx);
 
+/*
+ * DShot only. One frame of DShot command cmd (1-47) to motor motor_idx (init
+ * gpios[] order), or to every motor with -1; the others get stop. The frame
+ * carries the telemetry bit, which ESCs need to take a command. The buffered
+ * values are kept. No syscalls. Returns as esc_proto_apply(), and -1 for a
+ * bad argument or while the last frame out had throttle in it: send stop
+ * first.
+ * An ESC acts on a command only with its motor stopped and, for most, after
+ * the same command several times in a row (the EDT spec asks for at least 6;
+ * Betaflight sends 10, 1 ms apart). What each command does is the
+ * firmware's: 9 and 10 switch 3D mode in BLHeli_32 but bidirectional mode in
+ * Bluejay and AM32.
+ */
+int esc_proto_command(EscProtoCtx *ctx, int motor_idx, int cmd);
+
+/*
+ * DShot only. Turn Extended DShot Telemetry on (or off) in every ESC: DShot
+ * command 13 (14) ten times 1 ms apart, then, bidirectional, stop frames
+ * until every ESC has answered, for up to ESC_EDT_ANSWER_MS. Call it with
+ * the motors stopped and the ESCs armed on stop frames (Betaflight streams
+ * them for 3 s first); ESCs forget EDT at power-off. Sleeps, so not for a
+ * real-time thread; call it in place of the apply calls. Returns how many
+ * ESCs answered (0 when not bidirectional: there are no answers to read),
+ * or -1 as esc_proto_command(). An ESC without EDT does not answer and keeps
+ * sending eRPM alone.
+ */
+#define ESC_EDT_ANSWER_MS  100
+int esc_proto_edt(EscProtoCtx *ctx, bool on);
+
 int esc_proto_min_value(const EscProtoCtx *ctx);
 int esc_proto_max_value(const EscProtoCtx *ctx);
 int esc_proto_motor_count(const EscProtoCtx *ctx);
@@ -186,13 +217,31 @@ typedef struct {
 /* Counters since init. Same thread as apply/arm/stop. */
 void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out);
 
+/* EscTelemetry.status bits. Bluejay sets them for demag, desync and stall,
+ * each once in the status frame after the event. */
+#define ESC_EDT_STATUS_ALERT       0x80
+#define ESC_EDT_STATUS_WARNING     0x40
+#define ESC_EDT_STATUS_ERROR       0x20
+#define ESC_EDT_STATUS_MAX_STRESS  0x0F    /* the highest stress, 0-15 */
+
+/* Extended DShot Telemetry (EDT, esc_proto_edt) values are the last the ESC
+ * sent, -1 until it has sent one. Which of them come, and how often, is the
+ * firmware's choice: in their current sources Bluejay sends stress, status,
+ * temperature and its debug values, AM32 current, voltage and temperature. */
 typedef struct {
     bool     valid;          /* an eRPM reply has arrived */
     uint32_t erpm;           /* electrical rpm of the last eRPM reply, 0 = stopped */
     uint32_t age_frames;     /* frames read back since that reply */
-    int      temperature_c;  /* Extended DShot Telemetry, -1 = none yet */
-    int      voltage_cv;     /* EDT, 0.01 V, -1 = none yet */
-    int      current_a;      /* EDT, -1 = none yet */
+    bool     edt;            /* EDT frames are arriving (until the ESC answers EDT off) */
+    int      temperature_c;  /* EDT, deg C */
+    int      voltage_cv;     /* EDT, 0.01 V (0.25 V steps) */
+    int      current_a;      /* EDT, A */
+    int      stress;         /* EDT, 0-255 */
+    int      status;         /* EDT, ESC_EDT_STATUS_* */
+    int      debug1, debug2; /* EDT, the firmware's own meaning */
+    uint32_t status_alerts;  /* EDT status frames with the alert bit, since init */
+    uint32_t status_warnings;
+    uint32_t status_errors;
     uint32_t replies;        /* frames answered and decoded */
     uint32_t missing;        /* frames the ESC did not answer */
     uint32_t bad;            /* answers that failed GCR or CRC */

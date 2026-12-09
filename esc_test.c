@@ -49,6 +49,9 @@
  *   -c <ch>            DMA channel (default 10)
  *   -b                 bidirectional DShot: print every motor's eRPM and
  *                      answer rate once a second
+ *   -e                 with -b: turn Extended DShot Telemetry on once the
+ *                      stop time (-a) is over, and print every motor's EDT
+ *                      values once a second
  *   -w <us>            bidirectional: wait up to this long for the cycle
  *                      before instead of skipping the frame (default 0)
  *   -l                 loopback check, then exit: read the pins back while
@@ -502,8 +505,26 @@ typedef struct {
     double   apply_avg_us, apply_max_us;
 } RunResult;
 
+static void print_edt(const EscTelemetry *t, int gpio)
+{
+    printf("  GPIO%d", gpio);
+    if (!t->edt) {
+        printf(" none");
+        return;
+    }
+    if (t->temperature_c >= 0) printf(" %d C", t->temperature_c);
+    if (t->voltage_cv >= 0)    printf(" %d.%02d V", t->voltage_cv / 100, t->voltage_cv % 100);
+    if (t->current_a >= 0)     printf(" %d A", t->current_a);
+    if (t->stress >= 0)        printf(" stress %d", t->stress);
+    if (t->status >= 0)        printf(" status 0x%02X", t->status);
+    printf(" (alert %u warning %u error %u)", (unsigned)t->status_alerts,
+           (unsigned)t->status_warnings, (unsigned)t->status_errors);
+    if (t->debug1 >= 0)        printf(" debug %d", t->debug1);
+    if (t->debug2 >= 0)        printf("/%d", t->debug2);
+}
+
 static int run_loop(EscProtoCtx *esc, const int *gpios, int count, int rate_hz,
-                    int value, double arm_s, double run_s, RunResult *res)
+                    int value, double arm_s, double run_s, int edt, RunResult *res)
 {
     const int bidir = esc_proto_is_bidir(esc);
     int64_t period_ns = 1000000000LL / rate_hz;
@@ -520,6 +541,7 @@ static int run_loop(EscProtoCtx *esc, const int *gpios, int count, int rate_hz,
     int64_t  ap_all_sum = 0, ap_all_max = 0;
     uint32_t sent = 0, skipped = 0, prev_waits = 0;
     uint32_t prev_replies[ESC_MAX_MOTORS] = { 0 };
+    int      edt_asked = 0;
 
     while (!s_stop) {
         t_next += period_ns;
@@ -532,6 +554,23 @@ static int run_loop(EscProtoCtx *esc, const int *gpios, int count, int rate_hz,
         if (run_s > 0 && (now - t_start) >= (int64_t)(run_s * 1e9)) break;
 
         int armed = (now - t_start) >= (int64_t)(arm_s * 1e9);
+        if (armed && edt && !edt_asked) {
+            edt_asked = 1;
+            int n = esc_proto_edt(esc, true);
+            if (n < 0) {
+                fprintf(stderr, "esc_proto_edt failed\n");
+                return -1;
+            }
+            printf("EDT on: %d of %d ESCs answered\n", n, count);
+            /* It sent its own frames meanwhile: count answers from here. */
+            for (int m = 0; m < count; m++) {
+                EscTelemetry t;
+                esc_proto_telemetry(esc, m, &t);
+                prev_replies[m] = t.replies;
+            }
+            t_next = now_ns();
+            continue;
+        }
         esc_proto_set_all(esc, armed ? value : 0);
 
         int64_t a  = now_ns();
@@ -566,15 +605,25 @@ static int run_loop(EscProtoCtx *esc, const int *gpios, int count, int rate_hz,
                 printf("        waited %u (longest %.1f us)  early turns %u  eRPM",
                        st.waits - prev_waits, st.wait_max_ns / 1000.0, (unsigned)st.early_turns);
                 prev_waits = st.waits;
+                int any_edt = edt;
                 for (int m = 0; m < count; m++) {
                     EscTelemetry t;
                     esc_proto_telemetry(esc, m, &t);
                     printf("  GPIO%d %u (%.0f %%)", gpios[m], t.valid ? t.erpm : 0,
                            sent ? 100.0 * (t.replies - prev_replies[m]) / sent : 0.0);
-                    if (t.temperature_c >= 0) printf(" %d C", t.temperature_c);
                     prev_replies[m] = t.replies;
+                    if (t.edt) any_edt = 1;
                 }
                 printf("\n");
+                if (any_edt) {
+                    printf("        EDT");
+                    for (int m = 0; m < count; m++) {
+                        EscTelemetry t;
+                        esc_proto_telemetry(esc, m, &t);
+                        print_edt(&t, gpios[m]);
+                    }
+                    printf("\n");
+                }
             }
             fflush(stdout);
             sent = skipped = 0;
@@ -610,6 +659,7 @@ static void usage(const char *prog)
         "  -s <ns>            analog: the step to aim for (default per protocol)\n"
         "  -c <ch>            DMA channel (default 10)\n"
         "  -b                 bidirectional DShot: print eRPM per motor\n"
+        "  -e                 with -b: turn EDT on after the stop time, print its values\n"
         "  -w <us>            bidirectional: wait this long for the cycle before (default 0)\n"
         "  -l                 loopback check (read the pins back), then exit\n"
         "  -k                 analog timing check without pins (implies -y), then exit\n"
@@ -629,12 +679,12 @@ int main(int argc, char **argv)
     const char *proto_arg = "dshot300";
     const char *value_arg = NULL;
     int    rate_hz = 0, wait_us = 0, dma_ch = 0, frames = 2000;
-    int    dry = 0, bidir = 0;
+    int    dry = 0, bidir = 0, edt = 0;
     double arm_s = 3.0, run_s = 0.0, sample_ns = 0.0;
     Mode   mode = MODE_RUN;
 
     int opt;
-    while ((opt = getopt(argc, argv, "p:r:t:a:d:ys:c:bw:lkn:h")) != -1) {
+    while ((opt = getopt(argc, argv, "p:r:t:a:d:ys:c:bew:lkn:h")) != -1) {
         switch (opt) {
             case 'p': proto_arg = optarg; break;
             case 'r': rate_hz   = atoi(optarg); break;
@@ -645,6 +695,7 @@ int main(int argc, char **argv)
             case 's': sample_ns = atof(optarg); break;
             case 'c': dma_ch    = atoi(optarg); break;
             case 'b': bidir     = 1; break;
+            case 'e': edt       = 1; break;
             case 'w': wait_us   = atoi(optarg); break;
             case 'l': mode      = MODE_LOOPBACK; break;
             case 'k': mode      = MODE_TIMING; break;
@@ -704,6 +755,10 @@ int main(int argc, char **argv)
     }
     if (wait_us < 0 || (wait_us > 0 && !bidir)) {
         fprintf(stderr, "-w takes a wait in microseconds and goes with -b\n");
+        return 1;
+    }
+    if (edt && (!bidir || mode != MODE_RUN)) {
+        fprintf(stderr, "-e reads EDT from the replies: it goes with -b, not -l or -k\n");
         return 1;
     }
 
@@ -801,7 +856,7 @@ int main(int argc, char **argv)
                 printf("! The motor will spin. Propellers off.\n");
             RunResult rr;
             rc = run_loop(esc, gpios, count, hz, value, all ? 0.0 : arm_s,
-                          (all && run_s <= 0) ? ALL_RUN_S : run_s, &rr);
+                          (all && run_s <= 0) ? ALL_RUN_S : run_s, edt, &rr);
             if (rc == 0 && (rr.errors || rr.sent == 0)) rc = 1;
             snprintf(r->line, sizeof(r->line), "%s  %d Hz  sent %u  skipped %u  errors %u  "
                      "apply %.1f/%.1f us", rc == 0 ? "PASS" : "FAIL", hz, rr.sent,

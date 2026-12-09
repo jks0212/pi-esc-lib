@@ -147,9 +147,9 @@ static int s_solve_timing(double want_ns, double pll_ns,
 /* =========================================================================
  * Frame encoding
  * ========================================================================= */
-static uint16_t s_dshot_frame(uint16_t value)
+static uint16_t s_dshot_frame(uint16_t value, bool telemetry)
 {
-    uint16_t packet = (uint16_t)((value & 0x7FF) << 1);   /* telem=0 */
+    uint16_t packet = (uint16_t)(((value & 0x7FF) << 1) | (telemetry ? 1u : 0u));
     uint16_t crc    = (uint16_t)((packet ^ (packet >> 4) ^ (packet >> 8)) & 0x0F);
     if (s_cfg.bidir) crc ^= 0x0F;        /* inverted CRC asks for a reply */
     return (uint16_t)((packet << 4) | crc);
@@ -660,7 +660,7 @@ static void s_dma_time_cycle(void)
 {
     uint16_t frames[DSHOT_MAX_MOTORS];
     for (int m = 0; m < s_count; m++)
-        frames[m] = s_dshot_frame(0);
+        frames[m] = s_dshot_frame(0, false);
 
     int64_t best = 0;
     for (int k = 0, timed = 0; k < 30 && timed < 5; k++) {
@@ -736,14 +736,19 @@ int dshot_send_raw(const uint16_t *frames)
     return 0;
 }
 
-int dshot_send(const uint16_t *values)
+int dshot_send_telem(const uint16_t *values, uint32_t telem_mask)
 {
     if (!s_initialized || !values) return -1;
 
     uint16_t frames[DSHOT_MAX_MOTORS];
     for (int m = 0; m < s_count; m++)
-        frames[m] = s_dshot_frame(values[m]);
+        frames[m] = s_dshot_frame(values[m], (telem_mask >> m) & 1u);
     return dshot_send_raw(frames);
+}
+
+int dshot_send(const uint16_t *values)
+{
+    return dshot_send_telem(values, 0);
 }
 
 uint32_t dshot_read_pins(void)

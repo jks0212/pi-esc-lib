@@ -57,16 +57,23 @@ typedef enum {
     DSHOT_TELEM_EDT  = 2,
 } DshotTelemKind;
 
-/* Extended DShot Telemetry types (the high nibble of the 12 data bits). */
+/* Extended DShot Telemetry types (the high nibble of the 12 data bits). The
+ * ESC sends them only once DShot command 13 has turned EDT on, each in place
+ * of an eRPM reply now and then; which ones and how often is the firmware's
+ * choice. */
 enum {
     DSHOT_EDT_TEMPERATURE = 0x2,    /* deg C */
     DSHOT_EDT_VOLTAGE     = 0x4,    /* 0.25 V steps */
     DSHOT_EDT_CURRENT     = 0x6,    /* A */
-    DSHOT_EDT_DEBUG1      = 0x8,
+    DSHOT_EDT_DEBUG1      = 0x8,    /* the firmware's own meaning */
     DSHOT_EDT_DEBUG2      = 0xA,
-    DSHOT_EDT_STRESS      = 0xC,
-    DSHOT_EDT_STATUS      = 0xE,
+    DSHOT_EDT_STRESS      = 0xC,    /* 0-255 */
+    DSHOT_EDT_STATUS      = 0xE,    /* bit 7 alert, 6 warning, 5 error, 3-0 max stress */
 };
+
+/* The ESC answers EDT on (command 13) with a status frame of value 0, and
+ * EDT off (command 14) with this one. */
+#define DSHOT_EDT_OFF_DATA  0xEFF
 
 typedef struct {
     DshotTelemKind kind;

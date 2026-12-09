@@ -36,6 +36,9 @@
 
 #define DSHOT_MIN   48
 #define DSHOT_MAX   2047
+#define DSHOT_CMD_MAX       47
+#define CMD_REPEATS         10      /* what Betaflight sends */
+#define CMD_GAP_US          1000
 
 typedef struct {
     const char *name;
@@ -63,10 +66,13 @@ struct EscProtoCtx {
     int                 current[ESC_MAX_MOTORS];
     int                 count;
     unsigned            skipped;
+    bool                throttle_out;   /* the last frame out had throttle in it */
     /* bidirectional */
     bool                bidir;
     DshotTelemTiming    timing;
     EscTelemetry        telem[ESC_MAX_MOTORS];
+    uint32_t            edt_on_frames[ESC_MAX_MOTORS];    /* EDT frames other than the off answer */
+    uint32_t            edt_off_frames[ESC_MAX_MOTORS];   /* answers to EDT off */
     DshotReplyEdges     edges;
 };
 
@@ -96,37 +102,69 @@ static void s_take_replies(EscProtoCtx *ctx)
             t->valid      = true;
             t->erpm       = r.erpm;
             t->age_frames = 0;
-        } else if (r.edt_type == DSHOT_EDT_TEMPERATURE) {
-            t->temperature_c = r.edt_value;
-        } else if (r.edt_type == DSHOT_EDT_VOLTAGE) {
-            t->voltage_cv = r.edt_value * 25;
-        } else if (r.edt_type == DSHOT_EDT_CURRENT) {
-            t->current_a = r.edt_value;
+            continue;
+        }
+        if (r.data12 == DSHOT_EDT_OFF_DATA) {
+            t->edt = false;
+            ctx->edt_off_frames[m]++;
+            continue;
+        }
+        t->edt = true;
+        ctx->edt_on_frames[m]++;
+        switch (r.edt_type) {
+        case DSHOT_EDT_TEMPERATURE: t->temperature_c = r.edt_value;      break;
+        case DSHOT_EDT_VOLTAGE:     t->voltage_cv    = r.edt_value * 25; break;
+        case DSHOT_EDT_CURRENT:     t->current_a     = r.edt_value;      break;
+        case DSHOT_EDT_DEBUG1:      t->debug1        = r.edt_value;      break;
+        case DSHOT_EDT_DEBUG2:      t->debug2        = r.edt_value;      break;
+        case DSHOT_EDT_STRESS:      t->stress        = r.edt_value;      break;
+        case DSHOT_EDT_STATUS:
+            t->status = r.edt_value;
+            if (r.edt_value & ESC_EDT_STATUS_ALERT)   t->status_alerts++;
+            if (r.edt_value & ESC_EDT_STATUS_WARNING) t->status_warnings++;
+            if (r.edt_value & ESC_EDT_STATUS_ERROR)   t->status_errors++;
+            break;
         }
     }
+}
+
+/* What a send returned, as apply returns it. */
+static int s_sent(EscProtoCtx *ctx, int rc, bool throttle)
+{
+    if (rc == -2) {
+        ctx->skipped++;
+        return 1;
+    }
+    if (rc == 0) ctx->throttle_out = throttle;
+    return rc;
+}
+
+/* One DShot frame, after the replies to the one before. */
+static int s_send_dshot(EscProtoCtx *ctx, const uint16_t *v, uint32_t telem_mask)
+{
+    if (ctx->bidir) s_take_replies(ctx);
+    return dshot_send_telem(v, telem_mask);
 }
 
 /* One frame of values (0 = stop). 0 sent, 1 skipped (previous frame still on
  * the wire), -1 error. */
 static int s_send(EscProtoCtx *ctx, const int *values)
 {
-    int rc;
+    int  rc;
+    bool throttle = false;
+    for (int m = 0; m < ctx->count; m++)
+        if (values[m]) throttle = true;
     if (ctx->proto->digital) {
         uint16_t v[ESC_MAX_MOTORS];
         for (int m = 0; m < ctx->count; m++) v[m] = (uint16_t)values[m];
-        if (ctx->bidir) s_take_replies(ctx);
-        rc = dshot_send(v);
+        rc = s_send_dshot(ctx, v, 0);
     } else {
         uint32_t w[ESC_MAX_MOTORS];
         for (int m = 0; m < ctx->count; m++)
             w[m] = (uint32_t)(values[m] ? values[m] : ctx->proto->min);
         rc = analog_send(w);
     }
-    if (rc == -2) {
-        ctx->skipped++;
-        return 1;
-    }
-    return rc;
+    return s_sent(ctx, rc, throttle);
 }
 
 static int s_send_stop(EscProtoCtx *ctx)
@@ -186,9 +224,9 @@ static int s_init_dshot(EscProtoCtx *ctx)
         dshot_telem_timing(&ctx->timing, info.reply_sample_ps / 1000.0,
                            dshot_telem_bit_ns(ctx->proto->kbit));
         for (int i = 0; i < ctx->count; i++) {
-            ctx->telem[i].temperature_c = -1;
-            ctx->telem[i].voltage_cv    = -1;
-            ctx->telem[i].current_a     = -1;
+            EscTelemetry *t = &ctx->telem[i];
+            t->temperature_c = t->voltage_cv = t->current_a = -1;
+            t->stress = t->status = t->debug1 = t->debug2 = -1;
         }
     }
     return 0;
@@ -327,6 +365,59 @@ int esc_proto_stop(EscProtoCtx *ctx)
 {
     if (!ctx) return -1;
     return s_send_stop(ctx);
+}
+
+int esc_proto_command(EscProtoCtx *ctx, int motor_idx, int cmd)
+{
+    if (!ctx || !ctx->proto->digital || ctx->throttle_out) return -1;
+    if (cmd < 1 || cmd > DSHOT_CMD_MAX || motor_idx < -1 || motor_idx >= ctx->count)
+        return -1;
+    uint16_t v[ESC_MAX_MOTORS] = { 0 };
+    uint32_t mask = 0;
+    for (int m = 0; m < ctx->count; m++) {
+        if (motor_idx >= 0 && m != motor_idx) continue;
+        v[m]  = (uint16_t)cmd;
+        mask |= 1u << m;
+    }
+    return s_sent(ctx, s_send_dshot(ctx, v, mask), false);
+}
+
+/* Motors whose ESC has answered EDT on (off) since the counts in before[]. */
+static int s_edt_answered(const EscProtoCtx *ctx, bool on, const uint32_t *before)
+{
+    const uint32_t *n = on ? ctx->edt_on_frames : ctx->edt_off_frames;
+    int answered = 0;
+    for (int m = 0; m < ctx->count; m++)
+        if (n[m] != before[m]) answered++;
+    return answered;
+}
+
+int esc_proto_edt(EscProtoCtx *ctx, bool on)
+{
+    if (!ctx || !ctx->proto->digital) return -1;
+
+    uint32_t before[ESC_MAX_MOTORS];
+    memcpy(before, on ? ctx->edt_on_frames : ctx->edt_off_frames, sizeof(before));
+
+    /* The same command back to back: a frame in between would start the
+     * ESC's count again. A skipped send put nothing on the wire. */
+    const int cmd = on ? DSHOT_CMD_EDT_ON : DSHOT_CMD_EDT_OFF;
+    for (int sent = 0, tries = 0; sent < CMD_REPEATS; ) {
+        if (tries++ >= 2 * CMD_REPEATS) return -1;
+        int rc = esc_proto_command(ctx, -1, cmd);
+        if (rc < 0) return -1;
+        if (rc == 0) sent++;
+        usleep(CMD_GAP_US);
+    }
+    if (!ctx->bidir) return 0;
+
+    /* Each send reads back the replies to the frame before. */
+    for (int ms = 0; ms < ESC_EDT_ANSWER_MS; ms++) {
+        if (s_edt_answered(ctx, on, before) == ctx->count) break;
+        s_send_stop(ctx);
+        usleep(1000);
+    }
+    return s_edt_answered(ctx, on, before);
 }
 
 int esc_proto_min_value(const EscProtoCtx *ctx)

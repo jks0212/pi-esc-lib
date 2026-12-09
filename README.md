@@ -29,8 +29,9 @@ opens it.
 3. [Specifications](#specifications)
 4. [Using the library](#using-the-library)
 5. [Bidirectional DShot](#bidirectional-dshot)
-6. [Bench tool](#bench-tool)
-7. [How it works](#how-it-works)
+6. [DShot commands and EDT](#dshot-commands-and-edt)
+7. [Bench tool](#bench-tool)
+8. [How it works](#how-it-works)
 
 ---
 
@@ -74,7 +75,7 @@ opens it.
 |---|---|
 | Pins | GPIO 8-25 (SMI data lines SD0-SD17), any subset, any order |
 | Channels | 1-8 motors. All go out in one SMI transfer, so every frame starts on every pin at the same instant |
-| Values | DShot: 0 = MOTOR_STOP, 48-2047. Analog: the pulse width in ns, 0 = the shortest pulse |
+| Values | DShot: 0 = MOTOR_STOP, 48-2047; commands 1-47 through `esc_proto_command()`. Analog: the pulse width in ns, 0 = the shortest pulse |
 | Repeat | none: one frame per call, the caller sends at its control rate |
 
 ### Analog pulses
@@ -128,16 +129,16 @@ time.
 
 ### Rules
 
-- **Nothing repeats on its own.** Every `apply`/`arm`/`stop` puts exactly
-  one frame on the wire, so the caller keeps calling at its control rate,
-  also while idle. An analog frame ends right after its longest pulse: the
-  low time between pulses is what the caller leaves.
+- **Nothing repeats on its own.** Every `apply`/`arm`/`stop`/`command`
+  puts exactly one frame on the wire, so the caller keeps calling at its
+  control rate, also while idle. An analog frame ends right after its
+  longest pulse: the low time between pulses is what the caller leaves.
 - **A skipped frame returns 1.** `esc_proto_apply()` returns 1 when the
   previous frame was still going out.
 - **One context, one sending thread.** DShot and analog take turns: there
   is one SMI.
-- **Real-time calls.** `apply`, `arm` and `stop` make no syscalls. `init`
-  and `deinit` do, and `deinit` sleeps.
+- **Real-time calls.** `apply`, `arm`, `stop` and `command` make no
+  syscalls. `init`, `deinit` and `edt` do, and `deinit` and `edt` sleep.
 - **Settings go before init**: `esc_proto_set_dry_run()`,
   `set_dma_channel()`, `set_sample_ns()`, `set_bidir()`, `set_wait_us()`.
 
@@ -213,6 +214,41 @@ refuses a DMA channel that is running, and on the BCM2711 channels 11-14
 
 ---
 
+## DShot commands and EDT
+
+`esc_proto_command(ctx, motor, cmd)` puts one frame of DShot command `cmd`
+(1-47) on the wire: to one motor (`motor` in init order) or to every motor
+(-1), stop to the others, with the telemetry bit set that ESCs need to take
+a command. It returns like `apply`, and -1 while the last frame out had
+throttle in it. An ESC acts on a command only with its motor stopped and,
+for most commands, after the same one several times in a row, so the caller
+sends it in a run. What a command does is the firmware's: 9 and 10 switch 3D
+mode in BLHeli_32 but bidirectional mode in Bluejay and AM32.
+
+`esc_proto_edt(ctx, true)` turns Extended DShot Telemetry (EDT) on in every
+ESC: command 13 ten times 1 ms apart, as Betaflight sends it (the EDT spec
+asks for at least six), then, bidirectional, stop frames until each ESC has
+answered, for up to 100 ms. It returns how many answered; an ESC without
+EDT keeps sending eRPM alone. Call it with the motors stopped once the ESCs
+have armed on stop frames (Betaflight streams them for 3 s first), and after
+every power-up: ESCs forget EDT at power-off. `esc_proto_edt(ctx, false)`
+turns it off (command 14).
+
+Some replies then carry EDT in place of eRPM, and `esc_proto_telemetry()`
+gives the last value of each kind: temperature, voltage, current, stress,
+status and two debug values, -1 until the ESC has sent one. Which kinds
+come, and how often, is the firmware's choice: in their current sources
+Bluejay sends stress, status, temperature and its debug values, AM32
+current, voltage and temperature. A status frame reports an alert, warning
+or error (in Bluejay a demag, desync or stall) once, so
+`status_alerts`, `status_warnings` and `status_errors` count them.
+
+Not yet tried on a real ESC: the command frames were read back on a Pi 4,
+plain and bidirectional, and the EDT handling was checked against simulated
+replies.
+
+---
+
 ## Bench tool
 
 ### Quick start
@@ -223,6 +259,7 @@ sudo ./esc_test -p all -y 12 13             # 1. dry run, every protocol: pins u
 sudo ./esc_test -p all -l 12 13             # 2. nothing attached to GPIO 12/13: every protocol read back
 sudo ./esc_test -p all -k 12 13             # 3. analog pulses timed on the SMI itself, no pins
 sudo ./esc_test -p oneshot125 -t 150 12     # 4. ESC on GPIO 12, propellers off: 150 µs after 3 s of stop
+sudo ./esc_test -p dshot600 -b -e 12        # 5. ESC on GPIO 12, motor stopped: eRPM and EDT once a second
 ```
 
 Step 2 on a Pi 4:
@@ -261,6 +298,7 @@ sudo ./esc_test [options] <gpio> [<gpio> ...]
 | `-s <ns>` | analog step to aim for | per protocol |
 | `-c <ch>` | DMA channel | 10 |
 | `-b` | bidirectional DShot: eRPM and answer rate once a second | off |
+| `-e` | with `-b`: EDT on after the stop time, its values once a second | off |
 | `-w <us>` | with `-b`: wait for the cycle before rather than skip | 0 |
 | `-l` | loopback check, then exit | off |
 | `-k` | analog timing check, then exit (implies `-y`) | off |

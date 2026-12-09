@@ -201,8 +201,19 @@ void dshot_exit(void);
  */
 int  dshot_send(const uint16_t *values);
 
-/* Same, but frames[] are the 16 bits to put on the wire as they are, MSB
- * first. For test patterns. */
+/* Same, with the telemetry bit set in the frames of the motors in telem_mask
+ * (bit m = motor m). DShot commands (values 1-47) need it: Bluejay drops a
+ * command without it. Plain DShot ESCs answer it on their serial telemetry
+ * wire. */
+int  dshot_send_telem(const uint16_t *values, uint32_t telem_mask);
+
+/* DShot commands that switch Extended DShot Telemetry on and off. An ESC
+ * takes them with its motor stopped and after several in a row. */
+#define DSHOT_CMD_EDT_ON   13
+#define DSHOT_CMD_EDT_OFF  14
+
+/* Same as dshot_send(), but frames[] are the 16 bits to put on the wire as
+ * they are, MSB first. For test patterns. */
 int  dshot_send_raw(const uint16_t *frames);
 
 /* Whether a frame is still going out. A register read, no syscalls. */
