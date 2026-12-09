@@ -13,10 +13,10 @@ The library maps the GPIO, SMI, clock-manager and DMA registers through
 | **OneShot125** | root, `/dev/dma_buffer`, one free DMA channel |
 | **OneShot42** | root, `/dev/dma_buffer`, one free DMA channel |
 | **MultiShot** | root, `/dev/dma_buffer`, one free DMA channel |
-| **DShot150** | root |
+| **DShot150** | root; bidirectional also needs `/dev/dma_buffer` and one free DMA channel |
 | **DShot300** | root; bidirectional also needs `/dev/dma_buffer` and one free DMA channel |
 | **DShot600** | root; bidirectional also needs `/dev/dma_buffer` and one free DMA channel |
-| **DShot1200** | root |
+| **DShot1200** | root; bidirectional also needs `/dev/dma_buffer` and one free DMA channel |
 
 `/dev/dma_buffer` is the `dma-buffer` kernel module of
 [pi-dma-buffer](https://github.com/jks0212/pi-dma-buffer). Plain DShot never
@@ -197,13 +197,14 @@ sudo ./quad_example -p oneshot125 -f 0.05    # propellers off: 5 % after arming,
 
 ## Bidirectional DShot
 
-`esc_proto_set_bidir(true)` before init, at DShot300 or DShot600, the
-speeds ESC firmware answers at. Every frame then goes out inverted, each
-`apply`/`arm`/`stop` reads back the replies to the frame before, and
-`esc_proto_telemetry()` gives each motor's eRPM (and Extended DShot
-Telemetry). One cycle, from the send to the end of the reply window, is
-about 100 µs at DShot600 (`esc_proto_cycle_ns()`); sends closer together
-skip their frame, or wait for it with `esc_proto_set_wait_us()`.
+`esc_proto_set_bidir(true)` before init (DShot only). Every frame then goes
+out inverted, each `apply`/`arm`/`stop` reads back the replies to the frame
+before, and `esc_proto_telemetry()` gives each motor's eRPM (and Extended
+DShot Telemetry). ESC firmware answers reliably at DShot300 and DShot600;
+at DShot150 and DShot1200 it depends on the firmware. One cycle, from the
+send to the end of the reply window, is about 100 µs at DShot600
+(`esc_proto_cycle_ns()`); sends closer together skip their frame, or wait
+for it with `esc_proto_set_wait_us()`.
 
 The library takes the last 64 KB of `/dev/dma_buffer`
 (`0x0F0000`-`0x100000`), as pi-dshot did; pi-lib keeps to the rest. Init
