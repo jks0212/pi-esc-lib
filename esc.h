@@ -31,8 +31,8 @@
  *   - DShot150/300/600/1200, plain or bidirectional (esc_proto_set_bidir).
  *   - PWM, OneShot125, OneShot42 and MultiShot.
  *   Plain DShot needs nothing but root. Bidirectional DShot and the analog
- *   protocols also need the dma-buffer kernel module of pi-lib-evl and a DMA
- *   channel nothing else drives (smi_hw.h).
+ *   protocols also need the dma-buffer kernel module of pi-dma-buffer and a
+ *   DMA channel nothing else drives (smi_hw.h).
  *   - Pins are GPIO 8-25 (SMI data lines). Analog steps are finest on
  *     GPIO 8-15.
  *   - Nothing repeats on its own. Every apply/arm/stop puts exactly one frame

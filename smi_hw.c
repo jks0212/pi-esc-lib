@@ -358,7 +358,7 @@ int smi_hw_dma_open(SmiDma *d, const SmiHw *hw, int channel, const char *who)
     fd = open(ESC_DMABUF_DEV, O_RDWR | O_SYNC);
     if (fd < 0) {
         fprintf(stderr, "%s: open(" ESC_DMABUF_DEV "): %s (the dma-buffer module "
-                "of pi-lib-evl)\n", who, strerror(errno));
+                "of pi-dma-buffer)\n", who, strerror(errno));
         d->ch = NULL;
         smi_hw_dma_close(d);
         return -1;

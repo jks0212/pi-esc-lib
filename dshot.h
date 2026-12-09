@@ -38,7 +38,7 @@
  *                     driver, DMA channel or other library.
  *   Bidirectional     The ESC answers every frame on the same wire with its
  *                     eRPM (dshot_telem.h). Needs, on top of the above:
- *                       - the dma-buffer kernel module of pi-lib-evl
+ *                       - the dma-buffer kernel module of pi-dma-buffer
  *                         (/dev/dma_buffer, 1 MB of uncached memory); this
  *                         library takes its last ESC_DMA_BUF_BYTES (smi_hw.h),
  *                         pi-lib keeps to the rest;

@@ -146,10 +146,11 @@
 #define DMA_CH_MAX        14
 
 /* What bidirectional DShot and the analog protocols need besides root: the
- * dma-buffer kernel module of pi-lib-evl (/dev/dma_buffer, 1 MB of uncached
- * memory), of which this library takes the last ESC_DMA_BUF_BYTES while
- * pi-lib keeps to the rest (pibase.h DMA_BUF_RESERVED_TAIL is the same
- * number), and one legacy DMA channel that nothing else drives. */
+ * dma-buffer kernel module of pi-dma-buffer (/dev/dma_buffer, 1 MB of
+ * uncached memory, its default size), of which this library takes the last
+ * ESC_DMA_BUF_BYTES while pi-lib keeps to the rest (pibase.h
+ * DMA_BUF_RESERVED_TAIL is the same number), and one legacy DMA channel that
+ * nothing else drives. */
 #define ESC_DMABUF_DEV      "/dev/dma_buffer"
 #define ESC_DMABUF_SIZE     0x100000
 #define ESC_DMA_BUF_BYTES   0x10000

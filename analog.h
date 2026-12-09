@@ -45,9 +45,9 @@
  * Kept to 12.5 M FIFO words a second, that did not happen with two cores
  * writing memory flat out (README).
  *
- * Needs root, the dma-buffer kernel module of pi-lib-evl (/dev/dma_buffer)
- * and one legacy DMA channel that nothing else drives (smi_hw.h), like
- * bidirectional DShot.
+ * Needs root, the dma-buffer kernel module of pi-dma-buffer
+ * (/dev/dma_buffer) and one legacy DMA channel that nothing else drives
+ * (smi_hw.h), like bidirectional DShot.
  *
  * ! BCM2835/2836/2837/2711 only; the Raspberry Pi 5 has no SMI.
  * ! Only the pins passed to init become SMI outputs. SPI0 sits on GPIO 7-11.
