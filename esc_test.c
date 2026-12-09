@@ -91,7 +91,7 @@
 #define LB_MAX_SAMPLES      65536
 #define LB_TRIES            5
 #define LB_BITS             16
-#define LB_UNC_MAX_NS       500.0
+#define LB_UNC_READS        3.0         /* an edge is known to two reads; more, one was held up */
 #define LB_SLACK_NS         50.0
 #define STRETCH_LIMIT_NS    1000.0
 #define ALL_RUN_S           2.0
@@ -288,7 +288,9 @@ static int lb_dshot(const int *gpios, int count)
  * Analog loopback: every read of the level register is followed by one of
  * the counter, so a pin change first seen on read i lies between counter
  * reads i-2 and i. A width is the fall less the rise, known to the sum of
- * half their spans.
+ * half their spans. A try counts when that is within LB_UNC_READS reads of
+ * its own pace: how fast the loop reads depends on the board and on where
+ * the code lands, and only a read held up at an edge spoils the width.
  * ========================================================================= */
 typedef struct {
     int    rises, falls, high_after;
@@ -373,7 +375,7 @@ static int lb_analog(const int *gpios, int count, const EscProtoCtx *esc)
                 double unc = (e[m].rise_span + e[m].fall_span) / 2.0;
                 double err = (e[m].fall_ns - e[m].rise_ns) - want[m];
                 if (e[m].rises != 1 || e[m].falls != 1 || e[m].high_after ||
-                    unc > LB_UNC_MAX_NS || (err < 0 ? -err : err) > unc + LB_SLACK_NS)
+                    unc > LB_UNC_READS * poll || (err < 0 ? -err : err) > unc + LB_SLACK_NS)
                     pass = 0;
             }
         }
@@ -386,7 +388,7 @@ static int lb_analog(const int *gpios, int count, const EscProtoCtx *esc)
             double got = p->fall_ns - p->rise_ns;
             double err = got - want[m];
             int ok = p->rises == 1 && p->falls == 1 && !p->high_after &&
-                     unc <= LB_UNC_MAX_NS && (err < 0 ? -err : err) <= unc + LB_SLACK_NS;
+                     unc <= LB_UNC_READS * poll && (err < 0 ? -err : err) <= unc + LB_SLACK_NS;
             if (p->rises != 1 || p->falls != 1)
                 printf("    GPIO%-2d sent %.3f us  read %d rises, %d falls%s  FAIL\n",
                        gpios[m], want[m] / 1000.0, p->rises, p->falls,

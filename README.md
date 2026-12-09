@@ -241,7 +241,8 @@ Step 2 on a Pi 4:
 
 A pin read takes about 190 ns, too slow for DShot1200, whose shortest high
 or low is 240 ns, so it gets no verdict. The analog widths read back within
-0.15 µs.
+0.25 µs; the reads place each edge to about two reads, and a try where a
+read was held up longer is repeated.
 
 ### Options
 
