@@ -1,0 +1,210 @@
+/*
+ * MIT License
+ *
+ * Copyright (c) 2026 ksjo
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+/*
+ * esc.h — ESC protocol library: DShot and the analog protocols on the SMI
+ *
+ * One per-motor interface for every protocol. A program includes this header
+ * and compiles esc.c, dshot.c, dshot_telem.c, analog.c and smi_hw.c.
+ *
+ *   - DShot150/300/600/1200, plain or bidirectional (esc_proto_set_bidir).
+ *   - PWM, OneShot125, OneShot42 and MultiShot.
+ *   Plain DShot needs nothing but root. Bidirectional DShot and the analog
+ *   protocols also need the dma-buffer kernel module of pi-lib-evl and a DMA
+ *   channel nothing else drives (smi_hw.h).
+ *   - Pins are GPIO 8-25 (SMI data lines). Analog steps are finest on
+ *     GPIO 8-15.
+ *   - Nothing repeats on its own. Every apply/arm/stop puts exactly one frame
+ *     on the wire, so the caller has to keep calling esc_proto_apply() at its
+ *     control rate, also while idle. An ESC that stops seeing frames stops
+ *     the motor. An analog frame ends right after its longest pulse, so the
+ *     time low between pulses is whatever the caller leaves.
+ */
+
+#ifndef ESC_H
+#define ESC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Values: DShot throttle for DShot, a pulse width in nanoseconds for the
+ * analog protocols, and 0 for stop in both (MOTOR_STOP, or the shortest
+ * pulse). esc_proto_min_value/max_value give the range:
+ *     DShot        48 - 2047
+ *     PWM          1000000 - 2000000 ns
+ *     OneShot125    125000 -  250000 ns
+ *     OneShot42      41667 -   83333 ns
+ *     MultiShot       5000 -   25000 ns */
+typedef enum {
+    ESC_PROTO_DSHOT150   = 0,
+    ESC_PROTO_DSHOT300   = 1,
+    ESC_PROTO_DSHOT600   = 2,
+    ESC_PROTO_DSHOT1200  = 3,
+    ESC_PROTO_PWM        = 4,
+    ESC_PROTO_ONESHOT125 = 5,
+    ESC_PROTO_ONESHOT42  = 6,
+    ESC_PROTO_MULTISHOT  = 7,
+    ESC_PROTO_COUNT
+} EscProto;
+
+#define ESC_MAX_MOTORS  8
+
+/* How long esc_proto_deinit() keeps sending stop before it lets go of the
+ * pins. */
+#define SAFE_END_MILLIS 50
+
+typedef struct EscProtoCtx EscProtoCtx;
+
+/*
+ *   gpios[] : array of GPIO numbers (8-25)
+ *   count   : 1-ESC_MAX_MOTORS
+ * Maps the registers, sets up and self-tests the SMI (and the DMA channel),
+ * then sends one stop frame and waits for it to go out. Needs root. Returns
+ * NULL on failure. Only one context may exist at a time.
+ */
+EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count);
+
+/* Sends stop for SAFE_END_MILLIS, then leaves the pins as plain outputs
+ * driven low. Sleeps, so not for a real-time thread. NULL-safe. */
+void esc_proto_deinit(EscProtoCtx *ctx);
+
+/*
+ * value within [min_value, max_value], or 0 (stop). Changes are buffered
+ * until esc_proto_apply(). Returns 0 / -1 (unknown gpio or out of range).
+ */
+int esc_proto_set(EscProtoCtx *ctx, int gpio, int value);
+int esc_proto_set_all(EscProtoCtx *ctx, int value);
+
+/*
+ * Put one frame with the buffered values on the wire. No syscalls, so it can
+ * be called from a real-time thread. Returns
+ *    0  frame started
+ *    1  the previous frame was still going out, so this one was skipped
+ *   -1  error
+ * Called slower than one frame time (esc_proto_frame_ns) it never returns 1;
+ * bidirectional, one cycle, less the wait set with esc_proto_set_wait_us().
+ */
+int esc_proto_apply(EscProtoCtx *ctx);
+
+/* Set every motor to min_value and send one stop frame. An ESC arms on a
+ * stream of them, so keep calling this (or apply with value 0) until it has. */
+int esc_proto_arm(EscProtoCtx *ctx);
+
+/* Send one stop frame. The buffered values are kept. */
+int esc_proto_stop(EscProtoCtx *ctx);
+
+int esc_proto_min_value(const EscProtoCtx *ctx);
+int esc_proto_max_value(const EscProtoCtx *ctx);
+int esc_proto_motor_count(const EscProtoCtx *ctx);
+int esc_proto_current_value(const EscProtoCtx *ctx, int motor_idx);
+const char *esc_proto_name(EscProto proto);
+/* "dshot600", "pwm", "oneshot125" ... (any case) -> EscProto, or -1. */
+int esc_proto_from_name(const char *name);
+int esc_proto_is_digital(const EscProtoCtx *ctx);
+
+/* The longest frame, or one bidirectional cycle. Sends closer together than
+ * this skip frames. */
+uint32_t esc_proto_frame_ns(const EscProtoCtx *ctx);
+
+/* Analog: the step of a pulse width, one SMI sample, in picoseconds. 0 for
+ * DShot. */
+uint32_t esc_proto_step_ps(const EscProtoCtx *ctx);
+
+/* Print the SMI (and DMA) registers and counters. NULL-safe. */
+void esc_proto_dump(const EscProtoCtx *ctx);
+
+/* Call before esc_proto_init(). With dry run on, the SMI is set up and run
+ * the same but the pins are left alone. Off by default; always on when built
+ * with NO_DRIVE. */
+void esc_proto_set_dry_run(bool on);
+
+/* Call before esc_proto_init(). The DMA channel of bidirectional DShot and
+ * the analog protocols: 1-14 (1-10 on a BCM2711), 0 = ESC_DMA_CHANNEL (10). */
+void esc_proto_set_dma_channel(int channel);
+
+/* Call before esc_proto_init(). Analog: the step to aim for, in ns; init
+ * takes the nearest the SMI clock makes, no shorter than 80 ns per FIFO word
+ * (20 ns on GPIO 8-15, 40 up to GPIO 23, 80 above). 0 (the default) = the
+ * protocol's: PWM 250, OneShot125 64, OneShot42 and MultiShot 20. */
+void esc_proto_set_sample_ns(double ns);
+
+/* Frames skipped because the previous one was still going out. */
+unsigned esc_proto_skipped(const EscProtoCtx *ctx);
+
+/* Call before esc_proto_init(). Bidirectional DShot: every frame goes out
+ * inverted and the ESCs answer it with their eRPM, which each apply/arm/stop
+ * reads back from the frame before. Needs the dma-buffer module and a DMA
+ * channel; esc_proto_init() fails without them, and for analog protocols.
+ * Off by default. */
+void esc_proto_set_bidir(bool on);
+int  esc_proto_is_bidir(const EscProtoCtx *ctx);
+
+/* Call before esc_proto_init(). Bidirectional: how long apply/arm/stop may
+ * wait for the cycle before to end, rather than skip their frame. For sends
+ * spaced close to one cycle with some jitter. 0 (the default) = never wait. */
+void esc_proto_set_wait_us(int us);
+
+/* Bidirectional: one cycle as timed at init, from the send until the pins
+ * drive again after the reply window. 0 when not bidirectional. */
+uint32_t esc_proto_cycle_ns(const EscProtoCtx *ctx);
+
+typedef struct {
+    uint32_t sent;           /* frames put on the wire */
+    uint32_t skipped;        /* frames skipped, the one before still running */
+    uint32_t errors;         /* FIFO or DMA errors, stalls recovered */
+    uint32_t waits;          /* bidirectional: sends that waited for the cycle before */
+    uint32_t wait_max_ns;    /* the longest of those waits */
+    uint32_t early_turns;    /* bidirectional: cycles that turned the pins around
+                                with the SMI still sending (DshotInfo.early_turns) */
+} EscProtoStats;
+
+/* Counters since init. Same thread as apply/arm/stop. */
+void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out);
+
+typedef struct {
+    bool     valid;          /* an eRPM reply has arrived */
+    uint32_t erpm;           /* electrical rpm of the last eRPM reply, 0 = stopped */
+    uint32_t age_frames;     /* frames read back since that reply */
+    int      temperature_c;  /* Extended DShot Telemetry, -1 = none yet */
+    int      voltage_cv;     /* EDT, 0.01 V, -1 = none yet */
+    int      current_a;      /* EDT, -1 = none yet */
+    uint32_t replies;        /* frames answered and decoded */
+    uint32_t missing;        /* frames the ESC did not answer */
+    uint32_t bad;            /* answers that failed GCR or CRC */
+} EscTelemetry;
+
+/* The telemetry of motor motor_idx (init gpios[] order) as of the last
+ * apply/arm/stop. Not thread-safe against them: call from the same thread.
+ * Returns 0, or -1 (not bidirectional / bad index). */
+int esc_proto_telemetry(const EscProtoCtx *ctx, int motor_idx, EscTelemetry *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ESC_H */
