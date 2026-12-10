@@ -82,6 +82,7 @@ static bool         s_bidir       = false;
 static int          s_wait_ns     = 0;
 static int          s_dma_channel = 0;
 static double       s_sample_ns   = 0.0;
+static uint32_t     s_period_ns   = 0;
 static EscProtoCtx *s_active      = NULL;
 
 /* Decode the replies to the frame before this one. */
@@ -212,6 +213,7 @@ void esc_proto_set_dry_run(bool on)       { s_dry_run = on; }
 void esc_proto_set_bidir(bool on)         { s_bidir = on; }
 void esc_proto_set_dma_channel(int ch)    { s_dma_channel = ch; }
 void esc_proto_set_sample_ns(double ns)   { s_sample_ns = (ns > 0) ? ns : 0.0; }
+void esc_proto_set_frame_period_ns(uint32_t ns) { s_period_ns = ns; }
 
 void esc_proto_set_wait_us(int us)
 {
@@ -220,6 +222,11 @@ void esc_proto_set_wait_us(int us)
 
 static int s_init_dshot(EscProtoCtx *ctx)
 {
+    if (s_period_ns) {
+        fprintf(stderr, "esc_proto_init: a frame period is for the analog protocols, not %s\n",
+                ctx->proto->name);
+        return -1;
+    }
     DshotConfig cfg = { .kbit = ctx->proto->kbit, .dry_run = s_dry_run,
                         .bidir = s_bidir, .wait_ns = s_wait_ns,
                         .dma_channel = s_dma_channel };
@@ -248,15 +255,16 @@ static int s_init_analog(EscProtoCtx *ctx)
     }
     AnalogConfig cfg = { .sample_ns    = s_sample_ns > 0 ? s_sample_ns : ctx->proto->sample_ns,
                          .max_width_ns = (uint32_t)ctx->proto->max,
+                         .period_ns    = s_period_ns,
                          .dry_run      = s_dry_run,
                          .dma_channel  = s_dma_channel };
     if (analog_init(ctx->gpios, ctx->count, &cfg) < 0) return -1;
     AnalogInfo info;
     analog_get_info(&info);
     double step_ns = info.sample_ps / 1000.0;
-    printf("esc: %s %d-%d ns in %.3f ns steps (%.0f steps)\n", ctx->proto->name,
-           ctx->proto->min, ctx->proto->max, step_ns,
-           (ctx->proto->max - ctx->proto->min) / step_ns);
+    printf("esc: %s %d-%d ns in %.3f ns steps (%.0f steps), frames %.2f us apart or more\n",
+           ctx->proto->name, ctx->proto->min, ctx->proto->max, step_ns,
+           (ctx->proto->max - ctx->proto->min) / step_ns, info.period_ns / 1000.0);
     return 0;
 }
 
@@ -306,10 +314,13 @@ void esc_proto_deinit(EscProtoCtx *ctx)
 {
     if (!ctx) return;
 
-    /* At least the stop pulse low between two stop pulses. */
+    /* At least the stop pulse low between two stop pulses, and no sooner
+     * than a frame allows. */
     int period_us = 1000;
     if (!ctx->proto->digital && 2 * (ctx->proto->min / 1000) > period_us)
         period_us = 2 * (ctx->proto->min / 1000);
+    int frame_us = (int)(esc_proto_frame_ns(ctx) / 1000) + 1;
+    if (frame_us > period_us) period_us = frame_us;
     for (int us = 0; us < SAFE_END_MILLIS * 1000; us += period_us) {
         s_send_stop(ctx);
         usleep((useconds_t)period_us);
@@ -466,7 +477,7 @@ uint32_t esc_proto_frame_ns(const EscProtoCtx *ctx)
     }
     AnalogInfo info;
     analog_get_info(&info);
-    return info.frame_max_ns;
+    return info.frame_max_ns > info.period_ns ? info.frame_max_ns : info.period_ns;
 }
 
 uint32_t esc_proto_step_ps(const EscProtoCtx *ctx)

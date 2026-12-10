@@ -81,6 +81,8 @@ static double   s_tick_ns    = 1.0;
 static double   s_stall_ns   = 0.0;             /* busy this long after a start = stalled */
 static uint64_t s_kick       = 0;               /* counter right before the frame started */
 static uint64_t s_started    = 0;               /* counter right after it */
+static uint64_t s_last_send  = 0;               /* s_started of the last frame a send started */
+static uint64_t s_period     = 0;               /* AnalogInfo.period_ns in counter ticks */
 static double   s_limit_ns   = 0.0;             /* the frame just started is over by then */
 static uint32_t s_last_samples = 0;
 static bool     s_overhead_ok  = false;
@@ -294,6 +296,14 @@ static inline bool s_busy(void)
     return (cs & SMI_CS_ACTIVE) || !(cs & SMI_CS_TXE);
 }
 
+/* Whether the last frame a send started began less than the period ago.
+ * Counted from the read after its start, so a frame whose start was
+ * preempted only holds the next one back longer. */
+static inline bool s_held(void)
+{
+    return smi_hw_ticks() - s_last_send < s_period;
+}
+
 /* Abort what is stuck and leave one low word on the data lines. */
 static void s_recover(void)
 {
@@ -381,7 +391,7 @@ static int s_end_ok(void)
  * ========================================================================= */
 bool analog_busy(void)
 {
-    return s_initialized && s_busy();
+    return s_initialized && (s_busy() || s_held());
 }
 
 int analog_send(const uint32_t *width_ns)
@@ -394,7 +404,7 @@ int analog_send(const uint32_t *width_ns)
         w[m] = (uint32_t)(width_ns[m] * s_inv_sample + 0.5);
     }
 
-    if (s_busy()) {
+    if (s_busy() || s_held()) {
         s_info.busy_skips++;
         /* Busy long past a frame time means the chain or the SMI is stuck.
          * Counted from the read after the start, and the status read again
@@ -411,6 +421,7 @@ int analog_send(const uint32_t *width_ns)
     uint32_t words = 0;
     int nr = s_build_runs(w, &words);
     s_kick_frame(s_runs, nr, words);
+    s_last_send = s_started;
     s_info.sends++;
     return 0;
 }
@@ -693,6 +704,9 @@ int analog_init(const int *gpios, int count, const AnalogConfig *cfg)
     uint32_t words_max = s_info.max_samples / (uint32_t)s_info.samples_per_word + 1;
     s_info.frame_max_ns = (uint32_t)(words_max * s_info.samples_per_word * s_sample_ns + 0.5);
     s_stall_ns = 4.0 * s_info.frame_max_ns + 100000.0;
+    s_info.period_ns = s_cfg.period_ns ? s_cfg.period_ns : s_cfg.max_width_ns;
+    s_period = (uint64_t)(s_info.period_ns / s_tick_ns);
+    if (s_period * s_tick_ns < s_info.period_ns) s_period++;
     if (1 + (2 * count + 1) + (int)(words_max / CB_WORDS_MAX) + 1 > CB_MAX) {
         fprintf(stderr, "analog: widths up to %u ns at %.2f ns a sample take more than "
                 "%d DMA control blocks\n", (unsigned)s_cfg.max_width_ns, s_sample_ns, CB_MAX);
@@ -739,19 +753,21 @@ int analog_init(const int *gpios, int count, const AnalogConfig *cfg)
         for (int i = 0; i < s_count; i++)
             smi_hw_gpio_fsel(&s_hw, s_gpios[i], GPIO_FSEL_ALT1);
     }
+    s_last_send   = smi_hw_ticks() - s_period;
     s_initialized = true;
 
     printf("analog: init OK  width %d (%d/word)  sample %u.%03u ns  (PLLD %u MHz / %d x %d: "
            "setup %d strobe %d hold %d)\n"
-           "  widths up to %u ns = %u samples, frame up to %u ns; FIFO %d words (TXD drops "
-           "at %d), CPU prefill %d, REQW %d\n"
+           "  widths up to %u ns = %u samples, frame up to %u ns, period %u ns; FIFO %d words "
+           "(TXD drops at %d), CPU prefill %d, REQW %d\n"
            "  DMA channel %d%s; SMI overhead %d ns; self-test frame %+d ns\n",
            s_info.width, s_info.samples_per_word,
            (unsigned)(s_info.sample_ps / 1000), (unsigned)(s_info.sample_ps % 1000),
            (unsigned)(s_info.plld_hz / 1000000u), s_info.clk_divi, clocks,
            s_info.setup, s_info.strobe, s_info.hold,
            (unsigned)s_cfg.max_width_ns, (unsigned)s_info.max_samples,
-           (unsigned)s_info.frame_max_ns, s_info.fifo_capacity, s_info.fifo_words,
+           (unsigned)s_info.frame_max_ns, (unsigned)s_info.period_ns,
+           s_info.fifo_capacity, s_info.fifo_words,
            s_info.prefill_words, s_info.reqw, s_info.dma_channel,
            s_info.dma_lite ? " (Lite)" : "", (int)s_info.overhead_ns, (int)s_info.selftest_ns);
     if (s_cfg.dry_run) {

@@ -77,6 +77,7 @@ opens it.
 | Channels | 1-8 motors. All go out in one SMI transfer, so every frame starts on every pin at the same instant |
 | Values | DShot: 0 = MOTOR_STOP, 48-2047; commands 1-47 through `esc_proto_command()`. Analog: the pulse width in ns, 0 = the shortest pulse |
 | Repeat | none: one frame per call, the caller sends at its control rate |
+| Analog rate | frames at least a frame period apart: by default the longest pulse, so never quicker than the protocol allows |
 
 ### Analog pulses
 
@@ -105,8 +106,28 @@ kept up with under memory load. That bounds the step:
 got:
 
 ```
-esc: OneShot125 125000-250000 ns in 64.000 ns steps (1953 steps)
+esc: OneShot125 125000-250000 ns in 64.000 ns steps (1953 steps), frames 250.00 us apart or more
 ```
+
+### Analog frame period
+
+A frame ends one FIFO word after its longest pulse, and the next starts no
+sooner than the frame period after it began: an `apply` before that returns
+1 and the line rests low. The period defaults to the protocol's longest
+pulse, so however fast the caller and whatever the widths, frames come at
+most at about 500 Hz (PWM), 4 kHz (OneShot125), 12 kHz (OneShot42) or
+40 kHz (MultiShot). Sent back to back at the longest pulse they leave about
+4 µs low on a Pi 4, the time the next send takes to start.
+
+An ESC that wants a slower rate or a longer low gets a longer period from
+`esc_proto_set_frame_period_ns()`: 20 ms for 50 Hz PWM, or Betaflight's
+limits, 2083 µs (480 Hz) for PWM, 500 µs for OneShot125, 100 µs for
+OneShot42 and 31.25 µs for MultiShot, which leave 83, 250, 16.7 and 6.25 µs
+low at the longest pulse. The period counts from the frame's start, a few
+µs after the call, so the pass after a late one can find it still running:
+a loop that sends on every pass keeps the period under its interval by its
+worst lateness plus about 5 µs. On a Pi 4 core of its own with
+`SCHED_FIFO`, 25 µs under was enough at 2 kHz and 50 µs at 400 Hz.
 
 ### DShot
 
@@ -131,10 +152,11 @@ time.
 
 - **Nothing repeats on its own.** Every `apply`/`arm`/`stop`/`command`
   puts exactly one frame on the wire, so the caller keeps calling at its
-  control rate, also while idle. An analog frame ends right after its
-  longest pulse: the low time between pulses is what the caller leaves.
+  control rate, also while idle. Analog frames start at least a frame
+  period apart (above).
 - **A skipped frame returns 1.** `esc_proto_apply()` returns 1 when the
-  previous frame was still going out.
+  previous frame was still going out or, analog, began less than the frame
+  period ago.
 - **A value out of range is clamped.** `esc_proto_set()` and `set_all()`
   take 0 (stop) or a value within min..max. Any other goes in as the nearer
   end and the call returns 1, so a motor never keeps an older value;
@@ -150,7 +172,8 @@ time.
   `command` make no syscalls. `init`, `deinit` and `edt` do, and `deinit`
   and `edt` sleep.
 - **Settings go before init**: `esc_proto_set_dry_run()`,
-  `set_dma_channel()`, `set_sample_ns()`, `set_bidir()`, `set_wait_us()`.
+  `set_dma_channel()`, `set_sample_ns()`, `set_frame_period_ns()`,
+  `set_bidir()`, `set_wait_us()`.
 
 ### Example: four motors in a control loop
 
@@ -361,6 +384,10 @@ CPU puts the first words (up to 60) into the FIFO; a DMA chain then writes
 by the SMI's DMA request. A FIFO the DMA lets run dry only holds the pins
 where they are, so a pulse can come out longer but never shorter; `-k`
 measures by how much.
+
+The frame period is kept on the CPU, with no DMA: a send compares the
+counter with the one read right after the last frame started, so a
+preemption there can only hold the next frame back longer.
 
 ### Checks at init
 

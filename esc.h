@@ -38,9 +38,10 @@
  *   - Nothing repeats on its own. Every apply/arm/stop/command puts exactly
  *     one frame on the wire, so the caller has to keep calling
  *     esc_proto_apply() at its control rate, also while idle. An ESC that
- *     stops seeing frames stops the motor. An analog frame ends right after
- *     its longest pulse, so the time low between pulses is whatever the
- *     caller leaves. esc_proto_edt() and esc_proto_deinit() are the
+ *     stops seeing frames stops the motor. Analog frames start at least a
+ *     frame period apart (esc_proto_set_frame_period_ns), so a caller
+ *     quicker than that has frames skipped rather than an ESC rate beyond
+ *     the protocol's. esc_proto_edt() and esc_proto_deinit() are the
  *     exceptions: they send a run of frames themselves, and sleep.
  */
 
@@ -111,7 +112,8 @@ int esc_proto_set_all(EscProtoCtx *ctx, int value);
  * Put one frame with the buffered values on the wire. No syscalls, so it can
  * be called from a real-time thread. Returns
  *    0  frame started
- *    1  the previous frame was still going out, so this one was skipped
+ *    1  the previous frame was still going out (analog: or started less than
+ *       the frame period ago), so this one was skipped
  *   -1  error
  * Called slower than one frame time (esc_proto_frame_ns) it never returns 1;
  * bidirectional, one cycle, less the wait set with esc_proto_set_wait_us().
@@ -163,8 +165,8 @@ const char *esc_proto_name(EscProto proto);
 int esc_proto_from_name(const char *name);
 int esc_proto_is_digital(const EscProtoCtx *ctx);
 
-/* The longest frame, or one bidirectional cycle. Sends closer together than
- * this skip frames. */
+/* The longest frame (analog: the frame period, if longer), or one
+ * bidirectional cycle. Sends closer together than this skip frames. */
 uint32_t esc_proto_frame_ns(const EscProtoCtx *ctx);
 
 /* Analog: the step of a pulse width, one SMI sample, in picoseconds. 0 for
@@ -189,7 +191,23 @@ void esc_proto_set_dma_channel(int channel);
  * protocol's: PWM 250, OneShot125 64, OneShot42 and MultiShot 20. */
 void esc_proto_set_sample_ns(double ns);
 
-/* Frames skipped because the previous one was still going out. */
+/* Call before esc_proto_init(). Analog: the shortest time from one frame's
+ * start to the next, in ns. A send sooner is skipped (apply returns 1),
+ * whatever the widths; the line rests low until the period is over. 0 (the
+ * default) = the protocol's longest pulse: PWM 2 ms, OneShot125 250 us,
+ * OneShot42 83.3 us, MultiShot 25 us, so the rate never goes past what the
+ * protocol allows. Longer for an ESC that wants a slower rate: 20000000 for
+ * 50 Hz PWM, or Betaflight's limits, which also leave a low time at the
+ * longest pulse: PWM 2083333 (480 Hz), OneShot125 500000, OneShot42 100000,
+ * MultiShot 31250. The period counts from the frame's start, a few us after
+ * the apply that sent it, so the pass after a late one can find it still
+ * running: a loop that sends on every pass keeps the period under its
+ * interval by its worst lateness plus about 5 us. esc_proto_init() fails
+ * with one set for DShot. */
+void esc_proto_set_frame_period_ns(uint32_t ns);
+
+/* Frames skipped because the previous one was still going out (analog: or
+ * started less than the frame period ago). */
 unsigned esc_proto_skipped(const EscProtoCtx *ctx);
 
 /* Call before esc_proto_init(). Bidirectional DShot: every frame goes out
@@ -211,7 +229,8 @@ uint32_t esc_proto_cycle_ns(const EscProtoCtx *ctx);
 
 typedef struct {
     uint32_t sent;           /* frames put on the wire */
-    uint32_t skipped;        /* frames skipped, the one before still running */
+    uint32_t skipped;        /* frames skipped, the one before still running
+                                (analog: or in its frame period) */
     uint32_t errors;         /* FIFO or DMA errors, stalls recovered */
     uint32_t clamped;        /* set/set_all values outside the range, clamped */
     uint32_t waits;          /* bidirectional: sends that waited for the cycle before */

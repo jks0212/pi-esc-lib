@@ -33,6 +33,7 @@
  * =========================================================================
  * One frame per send: every pin goes high at the same instant and each falls
  * after its own width, on a grid of SMI samples (AnalogConfig.sample_ns).
+ * Frames start at least AnalogConfig.period_ns apart.
  * PWM, OneShot125, OneShot42 and MultiShot differ only in their widths and
  * step (esc.h).
  *
@@ -63,6 +64,10 @@ typedef struct {
     bool     allow_fast;
     /* The longest width a send may ask for. */
     uint32_t max_width_ns;
+    /* The shortest time from one frame's start to the next: a send sooner
+     * is skipped, whatever its widths. 0 = max_width_ns, so frames never
+     * come quicker than the longest pulse allows. */
+    uint32_t period_ns;
     /* Leave the pins alone. The SMI and the DMA run the same, but nothing
      * reaches the header. Always on when built with NO_DRIVE, for a board
      * whose SMI pins drive motors. */
@@ -82,6 +87,7 @@ typedef struct {
     uint32_t sample_ps;         /* one SMI sample as programmed: the step */
     uint32_t max_samples;       /* max_width_ns in samples */
     uint32_t frame_max_ns;      /* the longest frame: max width and the low words after it */
+    uint32_t period_ns;         /* the shortest from one frame's start to the next */
     int      fifo_words;        /* words the FIFO takes before TXD drops */
     int      fifo_capacity;     /* words it takes before it flags an overflow */
     int      prefill_words;     /* words the CPU puts in before the chain starts */
@@ -92,7 +98,7 @@ typedef struct {
     int32_t  selftest_ns;       /* DMA-fed self-test frame beyond its expected time */
     /* running counters */
     uint32_t sends;
-    uint32_t busy_skips;        /* send found the previous frame still going out */
+    uint32_t busy_skips;        /* send found the previous frame going out or in its period */
     uint32_t dma_errors;        /* DMA channel flagged an error */
     uint32_t fifo_errors;       /* SMI flagged a FIFO or settings error */
     uint32_t stall_recover;     /* a frame that never ended was aborted */
@@ -117,11 +123,13 @@ void analog_exit(void);
  * max_width_ns, rounded to the nearest sample. No syscalls. Returns
  *    0  frame started
  *   -1  not initialised / bad argument
- *   -2  the previous frame is still going out; nothing was sent
+ *   -2  the previous frame is still going out, or started less than
+ *       period_ns ago; nothing was sent
  */
 int  analog_send(const uint32_t *width_ns);
 
-/* Whether a frame is still going out. Register reads, no syscalls. */
+/* Whether a send now would return -2. Register and counter reads, no
+ * syscalls. */
 bool analog_busy(void);
 
 /* Level of GPIO 0-31 as the pads see it, whatever function drives them. */
