@@ -66,6 +66,7 @@ struct EscProtoCtx {
     int                 current[ESC_MAX_MOTORS];
     int                 count;
     unsigned            skipped;
+    unsigned            clamped;        /* set values outside [min, max] */
     bool                throttle_out;   /* the last frame out had throttle in it */
     /* bidirectional */
     bool                bidir;
@@ -196,9 +197,15 @@ static int find_motor(const EscProtoCtx *ctx, int gpio)
     return -1;
 }
 
-static int value_ok(const EscProtoCtx *ctx, int v)
+/* 0 (stop) and values within [min, max] as they are, any other to the nearer
+ * end. Returns 1 when it moved the value. */
+static int s_clamp(EscProtoCtx *ctx, int *value)
 {
-    return v == 0 || (v >= ctx->proto->min && v <= ctx->proto->max);
+    const int v = *value;
+    if (v == 0 || (v >= ctx->proto->min && v <= ctx->proto->max)) return 0;
+    *value = v < ctx->proto->min ? ctx->proto->min : ctx->proto->max;
+    ctx->clamped++;
+    return 1;
 }
 
 void esc_proto_set_dry_run(bool on)       { s_dry_run = on; }
@@ -317,33 +324,20 @@ void esc_proto_deinit(EscProtoCtx *ctx)
 int esc_proto_set(EscProtoCtx *ctx, int gpio, int value)
 {
     if (!ctx) return -1;
-
-    if (!value_ok(ctx, value)) {
-        fprintf(stderr, "esc_proto_set: GPIO %d value %d out of range [%d, %d]\n",
-                gpio, value, ctx->proto->min, ctx->proto->max);
-        return -1;
-    }
     int idx = find_motor(ctx, gpio);
-    if (idx < 0) {
-        fprintf(stderr, "esc_proto_set: GPIO %d not registered\n", gpio);
-        return -1;
-    }
+    if (idx < 0) return -1;
+    int rc = s_clamp(ctx, &value);
     ctx->current[idx] = value;
-    return 0;
+    return rc;
 }
 
 int esc_proto_set_all(EscProtoCtx *ctx, int value)
 {
     if (!ctx) return -1;
-
-    if (!value_ok(ctx, value)) {
-        fprintf(stderr, "esc_proto_set_all: value %d out of range [%d, %d]\n",
-                value, ctx->proto->min, ctx->proto->max);
-        return -1;
-    }
+    int rc = s_clamp(ctx, &value);
     for (int i = 0; i < ctx->count; i++)
         ctx->current[i] = value;
-    return 0;
+    return rc;
 }
 
 int esc_proto_apply(EscProtoCtx *ctx)
@@ -488,8 +482,8 @@ void esc_proto_dump(const EscProtoCtx *ctx)
     if (!ctx) return;
     if (ctx->proto->digital) dshot_dump();
     else                     analog_dump();
-    printf("esc: %s, %d motors, skipped frames %u\n",
-           ctx->proto->name, ctx->count, ctx->skipped);
+    printf("esc: %s, %d motors, skipped frames %u, clamped values %u\n",
+           ctx->proto->name, ctx->count, ctx->skipped, ctx->clamped);
 }
 
 unsigned esc_proto_skipped(const EscProtoCtx *ctx)
@@ -516,6 +510,7 @@ void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out)
     memset(out, 0, sizeof(*out));
     if (!ctx) return;
     out->skipped = ctx->skipped;
+    out->clamped = ctx->clamped;
     if (ctx->proto->digital) {
         DshotInfo info;
         dshot_get_info(&info);

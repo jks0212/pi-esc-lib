@@ -135,10 +135,16 @@ time.
   longest pulse: the low time between pulses is what the caller leaves.
 - **A skipped frame returns 1.** `esc_proto_apply()` returns 1 when the
   previous frame was still going out.
+- **A value out of range is clamped.** `esc_proto_set()` and `set_all()`
+  take 0 (stop) or a value within min..max. Any other goes in as the nearer
+  end and the call returns 1, so a motor never keeps an older value;
+  `EscProtoStats.clamped` counts them. DShot 1-47 are commands:
+  `esc_proto_command()`.
 - **One context, one sending thread.** DShot and analog take turns: there
   is one SMI.
-- **Real-time calls.** `apply`, `arm`, `stop` and `command` make no
-  syscalls. `init`, `deinit` and `edt` do, and `deinit` and `edt` sleep.
+- **Real-time calls.** `set`, `set_all`, `apply`, `arm`, `stop` and
+  `command` make no syscalls. `init`, `deinit` and `edt` do, and `deinit`
+  and `edt` sleep.
 - **Settings go before init**: `esc_proto_set_dry_run()`,
   `set_dma_channel()`, `set_sample_ns()`, `set_bidir()`, `set_wait_us()`.
 

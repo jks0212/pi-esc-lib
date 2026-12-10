@@ -97,7 +97,10 @@ void esc_proto_deinit(EscProtoCtx *ctx);
 
 /*
  * value within [min_value, max_value], or 0 (stop). Changes are buffered
- * until esc_proto_apply(). Returns 0 / -1 (unknown gpio or out of range).
+ * until esc_proto_apply(). Any other value goes in as the nearer end of the
+ * range, so a motor never keeps an older value; EscProtoStats.clamped counts
+ * those. DShot 1-47 are commands: esc_proto_command(). No syscalls. Returns
+ * 0, 1 (clamped), or -1 (a gpio not given to esc_proto_init()).
  */
 int esc_proto_set(EscProtoCtx *ctx, int gpio, int value);
 int esc_proto_set_all(EscProtoCtx *ctx, int value);
@@ -208,13 +211,14 @@ typedef struct {
     uint32_t sent;           /* frames put on the wire */
     uint32_t skipped;        /* frames skipped, the one before still running */
     uint32_t errors;         /* FIFO or DMA errors, stalls recovered */
+    uint32_t clamped;        /* set/set_all values outside the range, clamped */
     uint32_t waits;          /* bidirectional: sends that waited for the cycle before */
     uint32_t wait_max_ns;    /* the longest of those waits */
     uint32_t early_turns;    /* bidirectional: cycles that turned the pins around
                                 with the SMI still sending (DshotInfo.early_turns) */
 } EscProtoStats;
 
-/* Counters since init. Same thread as apply/arm/stop. */
+/* Counters since init. Same thread as set/apply/arm/stop. */
 void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out);
 
 /* EscTelemetry.status bits. Bluejay sets them for demag, desync and stall,
