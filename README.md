@@ -116,8 +116,9 @@ sooner than the frame period after it began: an `apply` before that returns
 1 and the line rests low. The period defaults to the protocol's longest
 pulse, so however fast the caller and whatever the widths, frames come at
 most at about 500 Hz (PWM), 4 kHz (OneShot125), 12 kHz (OneShot42) or
-40 kHz (MultiShot). Sent back to back at the longest pulse they leave about
-4 µs low on a Pi 4, the time the next send takes to start.
+40 kHz (MultiShot). Sent back to back at the longest pulse they leave 3.2 to
+4.2 µs low on a Pi 4, measured on a scope: the rest of the last FIFO word,
+the next `apply` finding the SMI idle, and the next send starting.
 
 An ESC that wants a slower rate or a longer low gets a longer period from
 `esc_proto_set_frame_period_ns()`: 20 ms for 50 Hz PWM, or Betaflight's
