@@ -87,7 +87,9 @@ typedef struct EscProtoCtx EscProtoCtx;
  *   count   : 1-ESC_MAX_MOTORS
  * Maps the registers, sets up and self-tests the SMI (and the DMA channel),
  * then sends one stop frame and waits for it to go out. Needs root. Returns
- * NULL on failure. Only one context may exist at a time.
+ * NULL on failure. Only one context may exist at a time, and one program may
+ * drive the SMI: init holds /run/pi-smi.lock (flock) until deinit or the
+ * program's end, and fails while another program holds it.
  */
 EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count);
 

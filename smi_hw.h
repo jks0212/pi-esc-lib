@@ -201,9 +201,11 @@ static inline uint64_t smi_hw_ticks(void)
 
 double smi_hw_tick_ns(void);
 
-/* Check the SoC and that neither the kernel driver, a running program nor
- * this one (dshot and analog take turns) has the SMI, map the GPIO, SMI and
- * clock-manager registers through /dev/mem and read PLLD. A GPIO 0-27 in ALT1
+/* Check the SoC and that neither the kernel driver, another program nor this
+ * one (dshot and analog take turns) has the SMI, map the GPIO, SMI and
+ * clock-manager registers through /dev/mem and read PLLD. Another program
+ * holds the lock file /run/pi-smi.lock, which open takes until smi_hw_close()
+ * or the program's end, or is seen running transfers. A GPIO 0-27 in ALT1
  * outside alt1_ok is refused: it is an SMI line, and the frames would reach
  * it. Returns 0 / -1 with the reason on stderr, prefixed who. */
 int  smi_hw_open(SmiHw *hw, uint32_t alt1_ok, const char *who);

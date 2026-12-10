@@ -142,6 +142,10 @@ time.
   `esc_proto_command()`.
 - **One context, one sending thread.** DShot and analog take turns: there
   is one SMI.
+- **One program.** Init holds `/run/pi-smi.lock` (flock) until deinit or
+  the program ends, also by a crash or a kill. Another program's init fails
+  meanwhile and names the holder's PID, even while the holder sends
+  nothing.
 - **Real-time calls.** `set`, `set_all`, `apply`, `arm`, `stop` and
   `command` make no syscalls. `init`, `deinit` and `edt` do, and `deinit`
   and `edt` sleep.
@@ -363,7 +367,8 @@ measures by how much.
 Init switches the pins to the SMI only once every check passes:
 
 - the SoC is BCM2835/2836/2837/2711 and neither the kernel driver nor
-  another program has the SMI;
+  another program has the SMI: one that holds `/run/pi-smi.lock`, or one
+  without the lock whose transfers are seen running for 50 ms;
 - no other GPIO 0-27 is in ALT1, where the frames would reach it;
 - the SMI clock starts and the settings are accepted;
 - the FIFO depth is measured, and words loaded without `START` stay in it;

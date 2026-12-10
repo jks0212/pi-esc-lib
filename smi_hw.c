@@ -31,12 +31,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include "smi_hw.h"
 
 #define DT_SOC_RANGES       "/proc/device-tree/soc/ranges"
 #define KERNEL_SMI_DRIVER   "/sys/bus/platform/drivers/smi-bcm2835"
+#define SMI_LOCK_PATH       "/run/pi-smi.lock"
 #define PLLD_RATE_PATH      "/sys/kernel/debug/clk/plld_per/clk_rate"
 #define DMABUF_IOCTL_PHYS   _IOR(0xF0, 1, uint32_t)
 #define IN_USE_WATCH_NS     50000000LL
@@ -152,14 +154,74 @@ static int s_alt1_stray(const SmiHw *hw, uint32_t alt1_ok)
     return -1;
 }
 
-static const SmiHw *s_owner = NULL;
+static const SmiHw *s_owner   = NULL;
+static int          s_lock_fd = -1;
+
+/* The name of process pid, or "". */
+static void s_comm(long pid, char *out, size_t size)
+{
+    out[0] = '\0';
+    if (pid <= 0) return;
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, out, size - 1);
+    close(fd);
+    out[n > 0 ? n : 0] = '\0';
+    char *nl = strchr(out, '\n');
+    if (nl) *nl = '\0';
+}
+
+/* One program at a time: an exclusive flock on SMI_LOCK_PATH, which the
+ * kernel drops when the program ends, killed or not. Not passed on to a
+ * program it runs. The file holds the PID, for the message of the next. */
+static int s_lock(const char *who)
+{
+    int fd = open(SMI_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "%s: open(%s): %s\n", who, SMI_LOCK_PATH, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int err = errno;
+        char text[16] = { 0 };
+        ssize_t n = pread(fd, text, sizeof(text) - 1, 0);
+        close(fd);
+        if (err != EWOULDBLOCK) {
+            fprintf(stderr, "%s: flock(%s): %s\n", who, SMI_LOCK_PATH, strerror(err));
+            return -1;
+        }
+        long pid = n > 0 ? atol(text) : 0;
+        char comm[32], holder[64] = "another program";
+        s_comm(pid, comm, sizeof(comm));
+        if (pid > 0 && comm[0])
+            snprintf(holder, sizeof(holder), "PID %ld (%s)", pid, comm);
+        else if (pid > 0)
+            snprintf(holder, sizeof(holder), "PID %ld", pid);
+        fprintf(stderr, "%s: %s drives the SMI (it holds %s): stop it first\n",
+                who, holder, SMI_LOCK_PATH);
+        return -1;
+    }
+    char text[24];
+    int len = snprintf(text, sizeof(text), "%ld\n", (long)getpid());
+    if (ftruncate(fd, 0) < 0 || pwrite(fd, text, (size_t)len, 0) != len)
+        fprintf(stderr, "%s: writing the PID to %s: %s\n", who, SMI_LOCK_PATH,
+                strerror(errno));
+    s_lock_fd = fd;
+    return 0;
+}
 
 void smi_hw_close(SmiHw *hw)
 {
     s_unmap(&hw->gpio);
     s_unmap(&hw->smi);
     s_unmap(&hw->cm);
-    if (s_owner == hw) s_owner = NULL;
+    if (s_owner == hw) {
+        s_owner = NULL;
+        close(s_lock_fd);
+        s_lock_fd = -1;
+    }
 }
 
 int smi_hw_open(SmiHw *hw, uint32_t alt1_ok, const char *who)
@@ -181,10 +243,13 @@ int smi_hw_open(SmiHw *hw, uint32_t alt1_ok, const char *who)
                 "remove dtoverlay=smi\n", who, KERNEL_SMI_DRIVER);
         return -1;
     }
+    if (s_lock(who) < 0) return -1;
+    s_owner = hw;
 
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (fd < 0) {
         fprintf(stderr, "%s: open(/dev/mem): %s\n", who, strerror(errno));
+        smi_hw_close(hw);
         return -1;
     }
     hw->gpio = s_map(fd, hw->periph_base + OFS_GPIO);
@@ -210,7 +275,6 @@ int smi_hw_open(SmiHw *hw, uint32_t alt1_ok, const char *who)
         return -1;
     }
     hw->plld_hz = s_plld_hz(hw->periph_base, who);
-    s_owner = hw;
     return 0;
 }
 
