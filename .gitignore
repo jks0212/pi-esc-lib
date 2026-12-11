@@ -2,3 +2,4 @@ esc_test
 examples/bin/
 *.o
 dshot_telem_test
+.build-flags
