@@ -293,8 +293,14 @@ forgets EDT at power-off without a word. Which kinds
 come, and how often, is the firmware's choice: in their current sources
 Bluejay sends stress, status, temperature and its debug values, AM32
 current, voltage and temperature. A status frame reports an alert, warning
-or error (in Bluejay a demag, desync or stall) once, so
-`status_alerts`, `status_warnings` and `status_errors` count them.
+or error once, so `status_alerts`, `status_warnings` and `status_errors`
+count them. In Bluejay an alert is a demag, and a warning is what it calls
+a desync: the demag metric (stress, 120 when running clean) passed its
+power-off threshold, so it cut the drive until the next commutation to keep
+in step. The motor did not lose sync. An error is a stall: the motor
+dropped out of run mode with throttle on. Alerts and warnings are common
+under load: in a hover on a small quad (2026-12-11) most seconds had both,
+and no stall.
 
 Tried on Bluejay, four ESCs on a Pi Zero 2 W at DShot600 and DShot300
 (2026-12-11): `esc_proto_edt()` turned EDT on and off in all four, each

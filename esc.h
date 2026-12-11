@@ -277,12 +277,18 @@ typedef struct {
 /* Counters since init. Same thread as set/apply/arm/stop. */
 void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out);
 
-/* EscTelemetry.status bits. Bluejay sets them for demag, desync and stall,
- * each once in the status frame after the event. */
+/* EscTelemetry.status bits, each set once in the status frame after the
+ * event. In Bluejay, ALERT is a demag. WARNING is what it calls a desync:
+ * the demag metric (stress) passed its power-off threshold, so it cut the
+ * drive until the next commutation to keep in step. The motor did not lose
+ * sync and runs on. ERROR is a stall: the motor dropped out of run mode with
+ * throttle still on. ALERT and WARNING are common under load. */
 #define ESC_EDT_STATUS_ALERT       0x80
 #define ESC_EDT_STATUS_WARNING     0x40
 #define ESC_EDT_STATUS_ERROR       0x20
-#define ESC_EDT_STATUS_MAX_STRESS  0x0F    /* the highest stress, 0-15 */
+#define ESC_EDT_STATUS_MAX_STRESS  0x0F    /* the highest stress, 0-15 (Bluejay:
+                                              since the motor started,
+                                              (metric - 120) / 9) */
 
 /* Extended DShot Telemetry (EDT: esc_proto_edt, esc_proto_keep_edt) values
  * are the last the ESC sent, -1 until it has sent one. Which of them come,
@@ -300,7 +306,8 @@ typedef struct {
     int      temperature_c;  /* EDT, deg C */
     int      voltage_cv;     /* EDT, 0.01 V (0.25 V steps) */
     int      current_a;      /* EDT, A */
-    int      stress;         /* EDT, 0-255 */
+    int      stress;         /* EDT, 0-255 (Bluejay: its demag metric, 120 when
+                                running without demag) */
     int      status;         /* EDT, ESC_EDT_STATUS_* */
     int      debug1, debug2; /* EDT, the firmware's own meaning */
     uint32_t status_alerts;  /* EDT status frames with the alert bit, since init */
