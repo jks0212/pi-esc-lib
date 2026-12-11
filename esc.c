@@ -167,11 +167,16 @@ static int s_sent(EscProtoCtx *ctx, int rc, bool throttle)
     return rc;
 }
 
-/* One DShot frame, after the replies to the one before. */
+/* One DShot frame, after the replies to the one before. When those were
+ * not in yet but came in before the send, the send kept them: they are
+ * decoded after it, while the frame goes out. */
 static int s_send_dshot(EscProtoCtx *ctx, const uint16_t *v, uint32_t telem_mask)
 {
-    if (ctx->bidir) s_take_replies(ctx);
-    return dshot_send_telem(v, telem_mask);
+    if (!ctx->bidir) return dshot_send_telem(v, telem_mask);
+    s_take_replies(ctx);
+    int rc = dshot_send_telem(v, telem_mask);
+    if (dshot_bidir_kept()) s_take_replies(ctx);
+    return rc;
 }
 
 /* One frame of values (0 = stop). 0 sent, 1 skipped (previous frame still on
@@ -426,10 +431,8 @@ EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
 
     ctx->proto = &PROTO_TABLE[proto];
     ctx->count = count;
-    for (int i = 0; i < count; i++) {
-        ctx->gpios[i]   = gpios[i];
-        ctx->current[i] = ctx->proto->min;
-    }
+    for (int i = 0; i < count; i++)
+        ctx->gpios[i] = gpios[i];
 
     int rc = ctx->proto->digital ? s_init_dshot(ctx) : s_init_analog(ctx);
     if (rc < 0) {
@@ -498,8 +501,7 @@ int esc_proto_arm(EscProtoCtx *ctx)
 {
     if (!ctx) return -1;
 
-    for (int i = 0; i < ctx->count; i++)
-        ctx->current[i] = ctx->proto->min;
+    memset(ctx->current, 0, sizeof(ctx->current));
     return s_send_kept(ctx, s_stop);
 }
 

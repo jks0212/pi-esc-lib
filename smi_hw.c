@@ -339,22 +339,59 @@ void smi_hw_pins_plain_low(const SmiHw *hw, const int *gpios, int count)
         smi_hw_gpio_fsel(hw, gpios[i], GPIO_FSEL_OUTPUT);
 }
 
-void smi_hw_pins_pull_up(const SmiHw *hw, const int *gpios, int count)
+/* BCM2711: pin g's pull, read and written. */
+static uint32_t s_pup_pdn_get(const SmiHw *hw, int g)
+{
+    return (hw->gpio[REG(GPIO_PUP_PDN0) + g / 16] >> ((g % 16) * 2)) & 3u;
+}
+
+static void s_pup_pdn_set(const SmiHw *hw, int g, uint32_t pull)
+{
+    int r     = REG(GPIO_PUP_PDN0) + g / 16;
+    int shift = (g % 16) * 2;
+    hw->gpio[r] = (hw->gpio[r] & ~(3u << shift)) | ((pull & 3u) << shift);
+}
+
+/* BCM2835-2837: one GPPUD code to the pins in mask, write-only. */
+static void s_gppud(const SmiHw *hw, uint32_t code, uint32_t mask)
+{
+    hw->gpio[REG(GPPUD)] = code;
+    smi_hw_busy_wait_ns(5000);
+    hw->gpio[REG(GPPUDCLK0)] = mask;
+    smi_hw_busy_wait_ns(5000);
+    hw->gpio[REG(GPPUD)] = 0;
+    hw->gpio[REG(GPPUDCLK0)] = 0;
+}
+
+void smi_hw_pins_pull_up(const SmiHw *hw, const int *gpios, int count, uint8_t *was)
 {
     if (hw->periph_base == BASE_BCM2711) {
         for (int i = 0; i < count; i++) {
-            int g     = gpios[i];
-            int r     = REG(GPIO_PUP_PDN0) + g / 16;
-            int shift = (g % 16) * 2;
-            hw->gpio[r] = (hw->gpio[r] & ~(3u << shift)) | (1u << shift);
+            was[i] = (uint8_t)s_pup_pdn_get(hw, gpios[i]);
+            s_pup_pdn_set(hw, gpios[i], SMI_PULL_UP);
         }
     } else {
-        hw->gpio[REG(GPPUD)] = GPPUD_UP;
-        smi_hw_busy_wait_ns(5000);
-        hw->gpio[REG(GPPUDCLK0)] = s_mask(gpios, count);
-        smi_hw_busy_wait_ns(5000);
-        hw->gpio[REG(GPPUD)] = 0;
-        hw->gpio[REG(GPPUDCLK0)] = 0;
+        for (int i = 0; i < count; i++)
+            was[i] = gpios[i] <= GPIO_POWER_ON_UP_LAST ? SMI_PULL_UP : SMI_PULL_DOWN;
+        s_gppud(hw, GPPUD_UP, s_mask(gpios, count));
+    }
+}
+
+void smi_hw_pins_pull(const SmiHw *hw, const int *gpios, int count, const uint8_t *pull)
+{
+    if (hw->periph_base == BASE_BCM2711) {
+        for (int i = 0; i < count; i++)
+            s_pup_pdn_set(hw, gpios[i], pull[i]);
+        return;
+    }
+    static const uint32_t code[] = {
+        [SMI_PULL_NONE] = 0, [SMI_PULL_UP] = GPPUD_UP, [SMI_PULL_DOWN] = GPPUD_DOWN,
+    };
+    for (uint32_t p = SMI_PULL_NONE; p <= SMI_PULL_DOWN; p++) {
+        uint32_t mask = 0;
+        for (int i = 0; i < count; i++)
+            if (pull[i] == p) mask |= 1u << gpios[i];
+        if (mask) s_gppud(hw, code[p], mask);
     }
 }
 
@@ -365,6 +402,7 @@ void smi_hw_dma_reset(const SmiDma *d)
     smi_hw_busy_wait_ns(2000);
     d->ch[REG(DMA_CS)] = DMA_CS_RESET;
     smi_hw_busy_wait_ns(2000);
+    d->ch[REG(DMA_DEBUG)] = DMA_DEBUG_ERRORS;
 }
 
 void smi_hw_dma_close(SmiDma *d)
@@ -418,6 +456,7 @@ int smi_hw_dma_open(SmiDma *d, const SmiHw *hw, int channel, const char *who)
         return -1;
     }
     d->lite = (d->ch[REG(DMA_DEBUG)] & DMA_DEBUG_LITE) != 0;
+    smi_hw_dma_reset(d);        /* error flags left by a program before */
 
     fd = open(ESC_DMABUF_DEV, O_RDWR | O_SYNC);
     if (fd < 0) {

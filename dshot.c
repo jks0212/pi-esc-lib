@@ -57,9 +57,15 @@ static int64_t   s_stall_ns = 0;       /* busy this long after a start = stalled
 /* Bidirectional: whether a reply window is waiting to be collected. */
 static bool      s_reading = false;
 static int64_t   s_read_stall_ns = 0;
+/* Bidirectional: a collect found the cycle still running, so its window is
+ * wanted. A send that finds that cycle ended since leaves the window in its
+ * buffer for the next collect, and starts the other chain, which samples
+ * into the other buffer: the send itself touches neither. */
+static bool      s_wanted = false;
+static int       s_kept   = -1;        /* the chain whose window waits for collect, -1 none */
 
-/* Bidirectional: one chain of DMA control blocks per frame, in uncached
- * memory. */
+/* Bidirectional: a chain of DMA control blocks per frame, in uncached
+ * memory. There are two, alike but for the buffers they store into. */
 typedef struct {
     uint32_t ti, src, dst, len, stride, next, pad[2];
 } DmaCb;
@@ -73,11 +79,12 @@ enum {
 
 static SmiDma             s_dmac;
 static volatile uint32_t *s_dma_ch  = NULL;     /* our channel, while bidirectional */
-static volatile DmaCb    *s_cb      = NULL;
+static volatile DmaCb    *s_cb[2];              /* the two chains */
+static int                s_rx = 0;             /* the chain the next send starts */
 static volatile uint32_t *s_regval  = NULL;
 static volatile uint32_t *s_idle_dma = NULL;    /* one idle word the chain writes */
-static volatile uint32_t *s_rxwords = NULL;     /* reply samples */
-static volatile uint32_t *s_turn_cs = NULL;     /* SMI_CS as the wait before the turn last read it */
+static volatile uint32_t *s_rxbuf[2];           /* reply samples, one buffer per chain */
+static volatile uint32_t *s_turn_cs = NULL;     /* per chain: SMI_CS as the wait before the turn last read it */
 static volatile uint32_t *s_stamp   = NULL;     /* system timer, timing reads at init */
 static int                s_dma_reqw = 2;
 static int                s_turn_reads = 0;     /* reads of SMI_CS in the wait before the turn */
@@ -108,10 +115,23 @@ static void s_pins_plain_low(void)
     if (!s_cfg.dry_run) smi_hw_pins_plain_low(&s_hw, s_gpios, s_count);
 }
 
-/* Pull-ups hold the line high while the SMI listens for a reply. */
+/* Pull-ups hold the line high while the SMI listens for a reply. The pulls
+ * the pins had go back at teardown. */
+static bool    s_pulled = false;
+static uint8_t s_pull_was[DSHOT_MAX_MOTORS];
+
 static void s_pins_pull_up(void)
 {
-    if (!s_cfg.dry_run) smi_hw_pins_pull_up(&s_hw, s_gpios, s_count);
+    if (s_cfg.dry_run) return;
+    smi_hw_pins_pull_up(&s_hw, s_gpios, s_count, s_pull_was);
+    s_pulled = true;
+}
+
+static void s_pins_pull_back(void)
+{
+    if (!s_pulled) return;
+    smi_hw_pins_pull(&s_hw, s_gpios, s_count, s_pull_was);
+    s_pulled = false;
 }
 
 /* =========================================================================
@@ -287,9 +307,9 @@ static void s_dma_reset(void)
     smi_hw_dma_reset(&s_dmac);
 }
 
-static void s_cb_set(int i, uint32_t ti, uint32_t src, uint32_t dst, uint32_t len)
+static void s_cb_set(int c, int i, uint32_t ti, uint32_t src, uint32_t dst, uint32_t len)
 {
-    volatile DmaCb *cb = &s_cb[i];
+    volatile DmaCb *cb = &s_cb[c][i];
     cb->ti     = ti;
     cb->src    = src;
     cb->dst    = dst;
@@ -297,7 +317,7 @@ static void s_cb_set(int i, uint32_t ti, uint32_t src, uint32_t dst, uint32_t le
     cb->stride = 0;
     cb->next   = 0;
     cb->pad[0] = cb->pad[1] = 0;
-    if (i > 0) s_cb[i - 1].next = s_bus(cb);
+    if (i > 0) s_cb[c][i - 1].next = s_bus(cb);
 }
 
 static uint32_t s_len_units(int samples)
@@ -322,25 +342,28 @@ static void s_dma_build_chain(void)
     s_regval[RV_R_START]   = s_cs_read | SMI_CS_START;
     s_regval[RV_IDLE_LEN]  = s_len_units(s_info.samples_per_word);
 
-    int i = 0;
-    s_cb_set(i++, reg | DMA_TI_DEST_DREQ | DMA_TI_PERMAP(DREQ_SMI),
-             s_bus(s_idle_dma), smi + SMI_D, 4);
-    s_cb_set(i++, reg, smi + SMI_CS, s_bus(s_turn_cs), (uint32_t)s_turn_reads * 4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_DISABLE]), smi + SMI_CS, 4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_LEN]),     smi + SMI_L,  4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_ENABLE]),  smi + SMI_CS, 4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_START]),   smi + SMI_CS, 4);
-    s_cb_set(i++, reg | DMA_TI_DEST_INC | DMA_TI_SRC_DREQ | DMA_TI_PERMAP(DREQ_SMI),
-             smi + SMI_D, s_bus(s_rxwords), (uint32_t)s_reply_words * 4);
-    /* Back to write mode, and send one idle word. The pins go back to the
-     * last sample the SMI sent, the pad's high, but a turn that cut the SMI
-     * off could leave them low until the next frame (seen without the idle
-     * word, 2026-11-30, Pi 4); the idle word ends that within 1-3 us. */
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_IDLE_LEN]),  smi + SMI_L,  4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
-    s_cb_set(i++, reg, s_bus(s_idle_dma),              smi + SMI_D,  4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_START]),   smi + SMI_CS, 4);
+    for (int c = 0; c < 2; c++) {
+        int i = 0;
+        s_cb_set(c, i++, reg | DMA_TI_DEST_DREQ | DMA_TI_PERMAP(DREQ_SMI),
+                 s_bus(s_idle_dma), smi + SMI_D, 4);
+        s_cb_set(c, i++, reg, smi + SMI_CS, s_bus(&s_turn_cs[c]), (uint32_t)s_turn_reads * 4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_R_DISABLE]), smi + SMI_CS, 4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_R_LEN]),     smi + SMI_L,  4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_R_ENABLE]),  smi + SMI_CS, 4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_R_START]),   smi + SMI_CS, 4);
+        s_cb_set(c, i++, reg | DMA_TI_DEST_INC | DMA_TI_SRC_DREQ | DMA_TI_PERMAP(DREQ_SMI),
+                 smi + SMI_D, s_bus(s_rxbuf[c]), (uint32_t)s_reply_words * 4);
+        /* Back to write mode, and send one idle word. The pins go back to
+         * the last sample the SMI sent, the pad's high, but a turn that cut
+         * the SMI off could leave them low until the next frame (seen without
+         * the idle word, 2026-11-30, Pi 4); the idle word ends that within
+         * 1-3 us. */
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_IDLE_LEN]),  smi + SMI_L,  4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
+        s_cb_set(c, i++, reg, s_bus(s_idle_dma),              smi + SMI_D,  4);
+        s_cb_set(c, i++, reg, s_bus(&s_regval[RV_W_START]),   smi + SMI_CS, 4);
+    }
 }
 
 /* Write mode with the length of the frame and its pad, and the FIFO loaded
@@ -359,22 +382,47 @@ static void s_dma_start(void)
 {
     smi_hw_dma_wmb();
     s_dma_ch[REG(DMA_CS)]        = DMA_CS_END;            /* clear the last END */
-    s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[0]);
+    s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[s_rx][0]);
     s_dma_ch[REG(DMA_CS)]        = DMA_CS_ACTIVE | DMA_CS_PRIO(8) |
                                    DMA_CS_PANIC(15) | DMA_CS_WAIT_WR;
 }
 
-/* What the wait before the turn read last, once the chain has ended: if the
+/* What chain c's wait before the turn read last, once it has ended: if the
  * SMI was still sending, the turn cut it off. The next cycles wait longer. */
-static void s_check_turn(void)
+static void s_check_turn(int c)
 {
-    if (!(*s_turn_cs & SMI_CS_ACTIVE)) return;
+    if (!(s_turn_cs[c] & SMI_CS_ACTIVE)) return;
     s_info.early_turns++;
     if (s_turn_reads >= TURN_READS_MAX) return;
     s_turn_reads += s_turn_reads / 4 + 1;
     if (s_turn_reads > TURN_READS_MAX) s_turn_reads = TURN_READS_MAX;
-    s_cb[CB_TURN].len = (uint32_t)s_turn_reads * 4;
+    s_cb[0][CB_TURN].len = (uint32_t)s_turn_reads * 4;
+    s_cb[1][CB_TURN].len = (uint32_t)s_turn_reads * 4;
     s_info.turn_reads = s_turn_reads;
+}
+
+/* A cycle that has ended (cs as read after the end): whether its window can
+ * be read. A chain that ended in a DMA error has samples that cannot be
+ * trusted; the error is counted and cleared here, so that the next send
+ * does not find it again. */
+static bool s_dma_ended(uint32_t cs)
+{
+    s_reading = false;
+    if (!(cs & DMA_CS_ERROR)) return true;
+    s_info.dma_errors++;
+    s_info.reply_dropped++;
+    s_dma_reset();
+    return false;
+}
+
+/* Copy out the window of chain c, which has ended. */
+static void s_rx_read(int c, uint32_t *rx)
+{
+    smi_hw_dma_rmb();
+    s_check_turn(c);
+    /* Uncached memory: one wide copy is much cheaper than word reads. */
+    memcpy(rx, (const void *)s_rxbuf[c], (size_t)s_reply_words * 4);
+    s_info.collects++;
 }
 
 static int s_dma_send(const uint16_t *frames)
@@ -393,11 +441,23 @@ static int s_dma_send(const uint16_t *frames)
         /* A chain that never ends: stop it and start over. */
         s_info.stall_recover++;
         s_dma_reset();
-    } else if (cs & DMA_CS_ERROR) {
-        s_info.dma_errors++;
-        s_dma_reset();
+        if (s_reading) s_info.reply_dropped++;
+    } else if (s_reading && s_wanted) {
+        /* A collect found this cycle still running, and it has ended since:
+         * its window stays for the next collect, and this frame goes out on
+         * the other chain. */
+        if (s_dma_ended(cs)) {
+            s_kept = s_rx;
+            s_rx  ^= 1;
+        }
+    } else {
+        if (cs & DMA_CS_ERROR) {
+            s_info.dma_errors++;
+            s_dma_reset();
+        }
+        if (s_reading) s_info.reply_dropped++;
     }
-    if (s_reading) s_info.reply_dropped++;
+    s_wanted = false;
 
     uint32_t w[MAX_WORDS];
     s_build_words(frames, w);
@@ -433,13 +493,22 @@ static uint32_t s_dma_wait(void)
 }
 
 /* Whether the last cycle's samples are ready: 1 ready (copied into rx),
- * 0 nothing new, -2 still running. */
+ * 0 none to take (none since the last, or lost: a stall, a DMA error),
+ * -2 still running. A window kept by a send comes first. */
 static int s_dma_take(uint32_t *rx)
 {
+    if (s_kept >= 0) {
+        s_rx_read(s_kept, rx);
+        s_kept = -1;
+        return 1;
+    }
     if (!s_reading) return 0;
     uint32_t cs = s_dma_wait();
     if (cs & DMA_CS_ACTIVE) {
-        if (smi_hw_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) return -2;
+        if (smi_hw_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) {
+            s_wanted = true;
+            return -2;
+        }
         cs = s_dma_ch[REG(DMA_CS)];             /* after the clock, as in s_dma_send */
     }
     if (cs & DMA_CS_ACTIVE) {
@@ -449,14 +518,8 @@ static int s_dma_take(uint32_t *rx)
         s_reading = false;
         return 0;
     }
-    smi_hw_dma_rmb();
-    if (cs & DMA_CS_ERROR) s_info.dma_errors++;
-    else                   s_check_turn();
-
-    /* Uncached memory: one wide copy is much cheaper than word reads. */
-    memcpy(rx, (const void *)s_rxwords, (size_t)s_reply_words * 4);
-    s_reading = false;
-    s_info.collects++;
+    if (!s_dma_ended(cs)) return 0;
+    s_rx_read(s_rx, rx);
     return 1;
 }
 
@@ -585,9 +648,9 @@ static int s_dma_time_reads(void)
 {
     const uint32_t reg = DMA_TI_WAIT_RESP | DMA_TI_NO_WIDE;
     const uint32_t clo = BUS_PERIPH + OFS_ST + ST_CLO;
-    s_cb_set(0, reg, clo, s_bus(&s_stamp[0]), 4);
-    s_cb_set(1, reg, BUS_PERIPH + OFS_SMI + SMI_CS, s_bus(s_turn_cs), TIME_READS_N * 4);
-    s_cb_set(2, reg, clo, s_bus(&s_stamp[1]), 4);
+    s_cb_set(0, 0, reg, clo, s_bus(&s_stamp[0]), 4);
+    s_cb_set(0, 1, reg, BUS_PERIPH + OFS_SMI + SMI_CS, s_bus(&s_turn_cs[0]), TIME_READS_N * 4);
+    s_cb_set(0, 2, reg, clo, s_bus(&s_stamp[1]), 4);
 
     uint32_t best_us = 0;
     for (int k = 0; k < 5; k++) {
@@ -617,12 +680,15 @@ static int s_dma_setup(void)
     s_dma_ch = s_dmac.ch;
 
     uint8_t *base = s_dmac.mine;
-    s_cb       = (volatile DmaCb *)base;                      /* 32-byte aligned */
+    s_cb[0]    = (volatile DmaCb *)base;                      /* 32-byte aligned, */
+    s_cb[1]    = (volatile DmaCb *)(base + 0x200);            /* 12 blocks each */
     s_regval   = (volatile uint32_t *)(base + 0x400);
     s_idle_dma = (volatile uint32_t *)(base + 0x800);
     s_turn_cs  = (volatile uint32_t *)(base + 0x840);
     s_stamp    = (volatile uint32_t *)(base + 0x880);
-    s_rxwords  = (volatile uint32_t *)(base + 0x1000);
+    s_rxbuf[0] = (volatile uint32_t *)(base + 0x1000);
+    s_rxbuf[1] = (volatile uint32_t *)(base + 0x2000);
+    s_rx       = 0;
 
     *s_idle_dma = s_idle_words[0];
 
@@ -680,7 +746,7 @@ static void s_dma_time_cycle(void)
         t = smi_hw_now_ns();
         smi_hw_dma_rmb();
         uint32_t early = s_info.early_turns;
-        s_check_turn();
+        s_check_turn(s_rx);
         if (s_info.early_turns != early) {
             best  = 0;
             timed = 0;
@@ -766,6 +832,11 @@ int dshot_bidir_collect_edges(DshotReplyEdges *edges)
 {
     if (!s_initialized || !s_dma_ch || !edges) return -1;
     return s_dma_collect_edges(edges);
+}
+
+bool dshot_bidir_kept(void)
+{
+    return s_initialized && s_kept >= 0;
 }
 
 /* =========================================================================
@@ -1073,6 +1144,7 @@ static void s_teardown(void)
     }
     if (s_hw.cm)
         smi_hw_clock_stop(&s_hw);
+    s_pins_pull_back();
     smi_hw_close(&s_hw);
 }
 
@@ -1087,7 +1159,10 @@ static int s_fail(void)
  * ========================================================================= */
 int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
 {
-    if (s_initialized) return 0;
+    if (s_initialized) {
+        fprintf(stderr, "dshot_init: already initialised: dshot_exit() first\n");
+        return -1;
+    }
     if (!gpios || !cfg || count < 1 || count > DSHOT_MAX_MOTORS) {
         fprintf(stderr, "dshot_init: motor count 1-%d, got %d\n",
                 DSHOT_MAX_MOTORS, count);
@@ -1161,7 +1236,8 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
     s_cs_base = SMI_CS_ENABLE | SMI_CS_WRITE |
                 (s_info.samples_per_word > 1 ? SMI_CS_PXLDAT : 0);
     s_cs_read = s_cs_base & ~SMI_CS_WRITE;
-    s_reading = false;
+    s_reading = s_wanted = false;
+    s_kept    = -1;
 
     if (smi_hw_open(&s_hw, s_cfg.dry_run ? 0 : s_gpio_mask, "dshot_init") < 0) return -1;
     s_info.periph_base = s_hw.periph_base;

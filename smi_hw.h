@@ -58,8 +58,11 @@
 #define GPLEV0              0x34
 #define GPPUD               0x94    /* BCM2835-2837 pull control */
 #define GPPUDCLK0           0x98
-#define GPIO_PUP_PDN0       0xE4    /* BCM2711: 2 bits per pin, 01 = up */
+#define GPIO_PUP_PDN0       0xE4    /* BCM2711: 2 bits per pin, SMI_PULL_* */
 #define GPPUD_UP            2u
+#define GPPUD_DOWN          1u
+/* BCM2835-2837 at power-on: GPIO 0-8 pulled up, 9-27 down. */
+#define GPIO_POWER_ON_UP_LAST 8
 #define GPIO_FSEL_OUTPUT    1u
 #define GPIO_FSEL_ALT1      5u      /* SMI on GPIO 0-25 */
 #define GPIO_ALT1_LAST      27
@@ -217,12 +220,24 @@ int  smi_hw_clock_start(const SmiHw *hw, int divi, const char *who);
 void smi_hw_gpio_fsel(const SmiHw *hw, int gpio, uint32_t fsel);
 /* The pins as plain outputs driven low. */
 void smi_hw_pins_plain_low(const SmiHw *hw, const int *gpios, int count);
-void smi_hw_pins_pull_up(const SmiHw *hw, const int *gpios, int count);
+
+/* Pulls: the BCM2711's codes. */
+#define SMI_PULL_NONE  0u
+#define SMI_PULL_UP    1u
+#define SMI_PULL_DOWN  2u
+/* Pull-ups on the pins. The pulls they had go into was[], for
+ * smi_hw_pins_pull() to put back: as read on a BCM2711. The older chips
+ * cannot read them, and save their power-on pulls. */
+void smi_hw_pins_pull_up(const SmiHw *hw, const int *gpios, int count, uint8_t *was);
+/* Pin i gets pull[i] (SMI_PULL_*). */
+void smi_hw_pins_pull(const SmiHw *hw, const int *gpios, int count, const uint8_t *pull);
 
 /* Map /dev/dma_buffer and claim a DMA channel (0 = ESC_DMA_CHANNEL) that is
- * not running. Returns 0 / -1 with the reason on stderr. */
+ * not running, and reset it. Returns 0 / -1 with the reason on stderr. */
 int  smi_hw_dma_open(SmiDma *d, const SmiHw *hw, int channel, const char *who);
 void smi_hw_dma_close(SmiDma *d);
+/* Abort and reset the channel, and clear its error flags. CS.ERROR stays set
+ * until they are cleared in the DEBUG register (BCM2835 manual). */
 void smi_hw_dma_reset(const SmiDma *d);
 
 static inline uint32_t smi_hw_bus(const SmiDma *d, const volatile void *p)

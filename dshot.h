@@ -87,7 +87,8 @@ typedef struct {
      * NO_DRIVE, for a board whose SMI pins drive motors. */
     bool dry_run;
     /* Bidirectional DShot (see the top of this file for what it needs).
-     * Frames go out inverted (idle high) and the pins get pull-ups.
+     * Frames go out inverted (idle high) and the pins get pull-ups until
+     * dshot_exit().
      * dshot_send() loads the frame into the SMI FIFO and starts it; a DMA
      * channel runs the rest of the cycle in hardware: the pins turned into
      * inputs the moment the frame ends, the ESC replies sampled into memory,
@@ -170,7 +171,8 @@ typedef struct {
     uint32_t fifo_errors;       /* SMI flagged a FIFO or settings error */
     uint32_t stall_recover;     /* SMI was reset because it never went idle */
     uint32_t collects;          /* reply windows read out */
-    uint32_t reply_dropped;     /* window overwritten by a send before collect */
+    uint32_t reply_dropped;     /* windows lost: overwritten by a send before
+                                   collect, or ended in a stall or a DMA error */
     uint32_t dma_errors;        /* DMA channel flagged an error */
     uint32_t waits;             /* collects that waited for the cycle to end (wait_ns) */
     uint32_t wait_max_ns;       /* the longest of those waits */
@@ -181,14 +183,15 @@ typedef struct {
  * Map the registers, set up the SMI clock and timing, measure the FIFO,
  * self-test an all-low frame, then switch the pins to the SMI function
  * (unless dry_run). gpios[] are GPIO 8-25, count 1-DSHOT_MAX_MOTORS.
- * Returns 0 / -1 with the reason on stderr. The pins only become SMI outputs
- * once every check has passed; a failure leaves them untouched or as plain
- * outputs driven low.
+ * Returns 0 / -1 with the reason on stderr, also while initialised already
+ * (dshot_exit() first). The pins only become SMI outputs once every check
+ * has passed; a failure leaves them untouched or as plain outputs driven low.
  */
 int  dshot_init(const int *gpios, int count, const DshotConfig *cfg);
 
 /* Wait for the frame in flight, return the pins to plain outputs driven low,
- * then stop the SMI and its clock. */
+ * with the pulls they had before a bidirectional init, then stop the SMI and
+ * its clock. */
 void dshot_exit(void);
 
 /*
@@ -228,10 +231,16 @@ uint32_t dshot_read_pins(void);
  * starting a few microseconds after the frame. Decode with
  * dshot_telem_decode_samples(). Returns
  *    n  samples per motor (reply_samples)
- *    0  nothing new since the last collect
+ *    0  nothing new since the last collect, or the window was lost
+ *       (reply_dropped)
  *   -2  the cycle is still running (after waiting up to wait_ns for it)
  *   -1  not initialised in bidirectional mode
- * A dshot_send() before collect overwrites the window (reply_dropped).
+ * A dshot_send() before collect overwrites the window (reply_dropped),
+ * unless a collect found that cycle still running: the send then keeps the
+ * window (dshot_bidir_kept()), and the next collect returns it at once, the
+ * one after that the window of the frame the send put out. So collect until
+ * it returns 0 or less, or take the kept window right after the send, while
+ * the frame goes out.
  */
 int  dshot_bidir_collect(uint8_t level[][DSHOT_REPLY_MAX]);
 
@@ -239,6 +248,10 @@ int  dshot_bidir_collect(uint8_t level[][DSHOT_REPLY_MAX]);
  * samples: it is what the ESC layer uses every frame. Decode with
  * dshot_telem_decode_edges(). Same return values. */
 int  dshot_bidir_collect_edges(DshotReplyEdges *edges);
+
+/* Whether the last dshot_send() kept the window of the frame before it for
+ * the next collect. */
+bool dshot_bidir_kept(void);
 
 void dshot_get_info(DshotInfo *info);
 

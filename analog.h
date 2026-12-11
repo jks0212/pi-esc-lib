@@ -109,8 +109,9 @@ typedef struct {
  * Map the registers, set up the SMI clock and timing, measure the FIFO, time
  * the SMI's own overhead, send a DMA-fed self-test frame, then switch the pins
  * to the SMI function (unless dry_run). gpios[] are GPIO 8-25, count
- * 1-ANALOG_MAX_MOTORS. Returns 0 / -1 with the reason on stderr. Until every
- * check has passed the pins are plain outputs driven low.
+ * 1-ANALOG_MAX_MOTORS. Returns 0 / -1 with the reason on stderr, also while
+ * initialised already (analog_exit() first). Until every check has passed
+ * the pins are plain outputs driven low.
  */
 int  analog_init(const int *gpios, int count, const AnalogConfig *cfg);
 

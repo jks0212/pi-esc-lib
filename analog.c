@@ -319,7 +319,6 @@ static void s_take_errors(void)
 {
     if (s_dmac.ch[REG(DMA_CS)] & DMA_CS_ERROR) {
         s_info.dma_errors++;
-        s_dmac.ch[REG(DMA_DEBUG)] = DMA_DEBUG_ERRORS;
         smi_hw_dma_reset(&s_dmac);
     }
     if (s_rd(SMI_CS) & SMI_CS_ERRORS) s_info.fifo_errors++;
@@ -604,7 +603,10 @@ static int s_fail(void)
  * ========================================================================= */
 int analog_init(const int *gpios, int count, const AnalogConfig *cfg)
 {
-    if (s_initialized) return 0;
+    if (s_initialized) {
+        fprintf(stderr, "analog_init: already initialised: analog_exit() first\n");
+        return -1;
+    }
     if (!gpios || !cfg || count < 1 || count > ANALOG_MAX_MOTORS) {
         fprintf(stderr, "analog_init: motor count 1-%d, got %d\n", ANALOG_MAX_MOTORS, count);
         return -1;

@@ -89,7 +89,8 @@ typedef struct EscProtoCtx EscProtoCtx;
  *   gpios[] : array of GPIO numbers (8-25)
  *   count   : 1-ESC_MAX_MOTORS
  * Maps the registers, sets up and self-tests the SMI (and the DMA channel),
- * then sends one stop frame and waits for it to go out. Needs root. Returns
+ * then sends one stop frame and waits for it to go out. Every motor starts
+ * at 0 (stop). Needs root. Returns
  * NULL on failure. Only one context may exist at a time, and one program may
  * drive the SMI: init holds /run/pi-smi.lock (flock) until deinit or the
  * program's end, and fails while another program holds it.
@@ -124,8 +125,9 @@ int esc_proto_set_all(EscProtoCtx *ctx, int value);
  */
 int esc_proto_apply(EscProtoCtx *ctx);
 
-/* Set every motor to min_value and send one stop frame. An ESC arms on a
- * stream of them, so keep calling this (or apply with value 0) until it has. */
+/* Set every motor to 0 (stop) and send one stop frame, as set_all(ctx, 0)
+ * and apply would. An ESC arms on a stream of them, so keep calling this
+ * until it has. */
 int esc_proto_arm(EscProtoCtx *ctx);
 
 /* Send one stop frame. The buffered values are kept. */
