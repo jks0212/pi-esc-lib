@@ -143,8 +143,9 @@ int esc_proto_stop(EscProtoCtx *ctx);
  * An ESC acts on a command only with its motor stopped and, for most, after
  * the same command several times in a row (the EDT spec asks for at least 6;
  * Betaflight sends 10, 1 ms apart). What each command does is the
- * firmware's: 9 and 10 switch 3D mode in BLHeli_32 but bidirectional mode in
- * Bluejay and AM32.
+ * firmware's. 9 and 10 turn 3D mode (the motor spinning both ways) off and
+ * on, which Bluejay and AM32 call bidirectional; bidirectional DShot takes no
+ * command.
  */
 int esc_proto_command(EscProtoCtx *ctx, int motor_idx, int cmd);
 
