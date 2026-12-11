@@ -39,6 +39,26 @@
 #define DSHOT_CMD_MAX       47
 #define CMD_REPEATS         10      /* what Betaflight sends */
 #define CMD_GAP_US          1000
+#define CMD_GAP_NS          (CMD_GAP_US * 1000LL)
+#define MS_NS(ms)           ((int64_t)(ms) * 1000000LL)
+
+/* esc_proto_keep_edt */
+typedef struct {
+    bool     on;
+    int      sent;                          /* command frames of the run going out, -1 none */
+    uint32_t mask;                          /* its motors */
+    int64_t  last_ns;                       /* its last command frame */
+    int64_t  quiet_ns;                      /* the last frame asked with throttle, or a command */
+    uint32_t replies[ESC_MAX_MOTORS];       /* the counts as last looked at */
+    uint32_t edt_frames[ESC_MAX_MOTORS];
+    bool     heard[ESC_MAX_MOTORS];         /* an answer since keeping began */
+    int64_t  heard_ns[ESC_MAX_MOTORS];      /* the last answer */
+    int64_t  since_ns[ESC_MAX_MOTORS];      /* answering without a break since */
+    bool     edt[ESC_MAX_MOTORS];           /* an EDT frame since keeping began */
+    int64_t  edt_ns[ESC_MAX_MOTORS];        /* the last EDT frame */
+    int      tries[ESC_MAX_MOTORS];         /* runs since the last EDT frame or silence */
+    int64_t  next_ns[ESC_MAX_MOTORS];       /* no run before */
+} EdtKeep;
 
 typedef struct {
     const char *name;
@@ -75,7 +95,11 @@ struct EscProtoCtx {
     uint32_t            edt_on_frames[ESC_MAX_MOTORS];    /* EDT frames other than the off answer */
     uint32_t            edt_off_frames[ESC_MAX_MOTORS];   /* answers to EDT off */
     DshotReplyEdges     edges;
+    EdtKeep             keep;
+    uint32_t            edt_runs, edt_held;
 };
+
+static const int s_stop[ESC_MAX_MOTORS];
 
 static bool         s_dry_run     = false;
 static bool         s_bidir       = false;
@@ -97,6 +121,7 @@ static void s_take_replies(EscProtoCtx *ctx)
                : dshot_telem_decode_timed(&ctx->timing, e->first_level[m],
                                           e->edge[m], e->n_edges[m], &r);
         t->age_frames++;
+        t->edt_age_frames++;
         if (rc == DSHOT_TELEM_NO_REPLY) { t->missing++; continue; }
         if (rc != DSHOT_TELEM_OK)       { t->bad++;     continue; }
         t->replies++;
@@ -112,6 +137,7 @@ static void s_take_replies(EscProtoCtx *ctx)
             continue;
         }
         t->edt = true;
+        t->edt_age_frames = 0;
         ctx->edt_on_frames[m]++;
         switch (r.edt_type) {
         case DSHOT_EDT_TEMPERATURE: t->temperature_c = r.edt_value;      break;
@@ -171,8 +197,119 @@ static int s_send(EscProtoCtx *ctx, const int *values)
 
 static int s_send_stop(EscProtoCtx *ctx)
 {
-    static const int stop[ESC_MAX_MOTORS];
-    return s_send(ctx, stop);
+    return s_send(ctx, s_stop);
+}
+
+/* One frame of DShot command cmd to the motors in mask, stop to the others,
+ * with their telemetry bits set. */
+static int s_send_command(EscProtoCtx *ctx, uint32_t mask, int cmd)
+{
+    uint16_t v[ESC_MAX_MOTORS] = { 0 };
+    for (int m = 0; m < ctx->count; m++)
+        if (mask & (1u << m)) v[m] = (uint16_t)cmd;
+    return s_sent(ctx, s_send_dshot(ctx, v, mask), false);
+}
+
+/* esc_proto_keep_edt: take in what the ESCs answered since the last look. */
+static void s_edt_listen(EscProtoCtx *ctx, int64_t now)
+{
+    EdtKeep *k = &ctx->keep;
+    for (int m = 0; m < ctx->count; m++) {
+        if (ctx->telem[m].replies != k->replies[m]) {
+            k->replies[m] = ctx->telem[m].replies;
+            if (!k->heard[m] || now - k->heard_ns[m] > MS_NS(ESC_EDT_SILENT_MS)) {
+                /* Answering again after a silence: maybe just powered up,
+                 * and then EDT is off whatever it was. */
+                k->since_ns[m] = now;
+                k->tries[m]    = 0;
+                k->next_ns[m]  = now;
+            }
+            k->heard[m]    = true;
+            k->heard_ns[m] = now;
+        }
+        if (ctx->edt_on_frames[m] != k->edt_frames[m]) {
+            k->edt_frames[m] = ctx->edt_on_frames[m];
+            k->edt[m]        = true;
+            k->edt_ns[m]     = now;
+            k->tries[m]      = 0;
+            k->next_ns[m]    = now;
+        }
+    }
+}
+
+/* esc_proto_keep_edt: whether motor m's ESC is due a run of EDT on. */
+static bool s_edt_due(const EscProtoCtx *ctx, int m, int64_t now)
+{
+    const EdtKeep      *k = &ctx->keep;
+    const EscTelemetry *t = &ctx->telem[m];
+    if (!k->heard[m] || now - k->heard_ns[m] > MS_NS(ESC_EDT_SILENT_MS)) return false;
+    if (now - k->since_ns[m] < MS_NS(ESC_EDT_SETTLE_MS)) return false;
+    if (!t->valid || t->erpm != 0) return false;
+    if (k->edt[m] && now - k->edt_ns[m] < MS_NS(ESC_EDT_LOST_MS)) return false;
+    return k->tries[m] < ESC_EDT_TRIES && now >= k->next_ns[m];
+}
+
+/* esc_proto_keep_edt, before a frame of values goes out: true when a run of
+ * EDT on takes the send instead, with *rc as apply returns it (2 held back). */
+static bool s_edt_turn(EscProtoCtx *ctx, const int *values, int *rc)
+{
+    EdtKeep *k = &ctx->keep;
+    const int64_t now = smi_hw_now_ns();
+
+    s_edt_listen(ctx, now);
+    for (int m = 0; m < ctx->count; m++) {
+        if (values[m]) {
+            k->sent     = -1;
+            k->quiet_ns = now;
+            return false;
+        }
+    }
+
+    if (k->sent < 0) {
+        if (ctx->throttle_out || now - k->quiet_ns < MS_NS(ESC_EDT_QUIET_MS)) return false;
+        uint32_t mask = 0;
+        for (int m = 0; m < ctx->count; m++)
+            if (s_edt_due(ctx, m, now)) mask |= 1u << m;
+        if (!mask) return false;
+        k->mask    = mask;
+        k->sent    = 0;
+        k->last_ns = now - CMD_GAP_NS;
+    }
+
+    /* The same command back to back, nothing in between: any other frame
+     * would start the ESC's count again. A gap after the last as well, as
+     * Betaflight leaves one: the ESC acts on the command in its own time. */
+    if (now - k->last_ns < CMD_GAP_NS) {
+        ctx->edt_held++;
+        *rc = 2;
+        return true;
+    }
+    if (k->sent == CMD_REPEATS) {
+        for (int m = 0; m < ctx->count; m++) {
+            if (!(k->mask & (1u << m))) continue;
+            int n = ++k->tries[m];
+            k->next_ns[m] = now + (MS_NS(ESC_EDT_RETRY_MS) << (n - 1));
+        }
+        k->sent = -1;
+        return false;
+    }
+    *rc = s_send_command(ctx, k->mask, DSHOT_CMD_EDT_ON);
+    if (*rc == 0) {
+        k->last_ns = now;
+        if (++k->sent == CMD_REPEATS) ctx->edt_runs++;
+    } else if (*rc < 0) {
+        k->sent     = -1;
+        k->quiet_ns = now;
+    }
+    return true;
+}
+
+/* apply/arm/stop: one frame of values, unless a run of EDT on takes the turn. */
+static int s_send_kept(EscProtoCtx *ctx, const int *values)
+{
+    int rc;
+    if (ctx->keep.on && s_edt_turn(ctx, values, &rc)) return rc;
+    return s_send(ctx, values);
 }
 
 /* Wait, up to a few frame times, for the last frame to have gone out. The
@@ -354,7 +491,7 @@ int esc_proto_set_all(EscProtoCtx *ctx, int value)
 int esc_proto_apply(EscProtoCtx *ctx)
 {
     if (!ctx) return -1;
-    return s_send(ctx, ctx->current);
+    return s_send_kept(ctx, ctx->current);
 }
 
 int esc_proto_arm(EscProtoCtx *ctx)
@@ -363,13 +500,13 @@ int esc_proto_arm(EscProtoCtx *ctx)
 
     for (int i = 0; i < ctx->count; i++)
         ctx->current[i] = ctx->proto->min;
-    return s_send_stop(ctx);
+    return s_send_kept(ctx, s_stop);
 }
 
 int esc_proto_stop(EscProtoCtx *ctx)
 {
     if (!ctx) return -1;
-    return s_send_stop(ctx);
+    return s_send_kept(ctx, s_stop);
 }
 
 int esc_proto_command(EscProtoCtx *ctx, int motor_idx, int cmd)
@@ -377,14 +514,12 @@ int esc_proto_command(EscProtoCtx *ctx, int motor_idx, int cmd)
     if (!ctx || !ctx->proto->digital || ctx->throttle_out) return -1;
     if (cmd < 1 || cmd > DSHOT_CMD_MAX || motor_idx < -1 || motor_idx >= ctx->count)
         return -1;
-    uint16_t v[ESC_MAX_MOTORS] = { 0 };
-    uint32_t mask = 0;
-    for (int m = 0; m < ctx->count; m++) {
-        if (motor_idx >= 0 && m != motor_idx) continue;
-        v[m]  = (uint16_t)cmd;
-        mask |= 1u << m;
+    if (ctx->keep.on) {
+        ctx->keep.sent     = -1;
+        ctx->keep.quiet_ns = smi_hw_now_ns();
     }
-    return s_sent(ctx, s_send_dshot(ctx, v, mask), false);
+    uint32_t all = (1u << ctx->count) - 1;
+    return s_send_command(ctx, motor_idx < 0 ? all : 1u << motor_idx, cmd);
 }
 
 /* Motors whose ESC has answered EDT on (off) since the counts in before[]. */
@@ -423,6 +558,24 @@ int esc_proto_edt(EscProtoCtx *ctx, bool on)
         usleep(1000);
     }
     return s_edt_answered(ctx, on, before);
+}
+
+int esc_proto_keep_edt(EscProtoCtx *ctx, bool on)
+{
+    if (!ctx || !ctx->bidir) return -1;
+    EdtKeep *k = &ctx->keep;
+    if (on == k->on) return 0;
+    if (on) {
+        memset(k, 0, sizeof(*k));
+        for (int m = 0; m < ctx->count; m++) {
+            k->replies[m]    = ctx->telem[m].replies;
+            k->edt_frames[m] = ctx->edt_on_frames[m];
+        }
+        k->sent     = -1;
+        k->quiet_ns = smi_hw_now_ns();
+    }
+    k->on = on;
+    return 0;
 }
 
 int esc_proto_min_value(const EscProtoCtx *ctx)
@@ -495,6 +648,9 @@ void esc_proto_dump(const EscProtoCtx *ctx)
     else                     analog_dump();
     printf("esc: %s, %d motors, skipped frames %u, clamped values %u\n",
            ctx->proto->name, ctx->count, ctx->skipped, ctx->clamped);
+    if (ctx->bidir)
+        printf("esc: EDT kept %s, runs %u, sends held %u\n", ctx->keep.on ? "on" : "off",
+               (unsigned)ctx->edt_runs, (unsigned)ctx->edt_held);
 }
 
 unsigned esc_proto_skipped(const EscProtoCtx *ctx)
@@ -520,8 +676,10 @@ void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out)
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!ctx) return;
-    out->skipped = ctx->skipped;
-    out->clamped = ctx->clamped;
+    out->skipped  = ctx->skipped;
+    out->clamped  = ctx->clamped;
+    out->edt_runs = ctx->edt_runs;
+    out->edt_held = ctx->edt_held;
     if (ctx->proto->digital) {
         DshotInfo info;
         dshot_get_info(&info);

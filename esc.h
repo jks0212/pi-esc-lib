@@ -42,7 +42,9 @@
  *     frame period apart (esc_proto_set_frame_period_ns), so a caller
  *     quicker than that has frames skipped rather than an ESC rate beyond
  *     the protocol's. esc_proto_edt() and esc_proto_deinit() are the
- *     exceptions: they send a run of frames themselves, and sleep.
+ *     exceptions: they send a run of frames themselves, and sleep. With
+ *     esc_proto_keep_edt() on, a stop frame now and then gives way to a
+ *     DShot command, or to none at all.
  */
 
 #ifndef ESC_H
@@ -114,6 +116,8 @@ int esc_proto_set_all(EscProtoCtx *ctx, int value);
  *    0  frame started
  *    1  the previous frame was still going out (analog: or started less than
  *       the frame period ago), so this one was skipped
+ *    2  held back: esc_proto_keep_edt() is sending a run of DShot commands
+ *       to the stopped motors, and no frame may come between them
  *   -1  error
  * Called slower than one frame time (esc_proto_frame_ns) it never returns 1;
  * bidirectional, one cycle, less the wait set with esc_proto_set_wait_us().
@@ -148,13 +152,42 @@ int esc_proto_command(EscProtoCtx *ctx, int motor_idx, int cmd);
  * until every ESC has answered, for up to ESC_EDT_ANSWER_MS. Call it with
  * the motors stopped and the ESCs armed on stop frames (Betaflight streams
  * them for 3 s first); ESCs forget EDT at power-off. Sleeps, so not for a
- * real-time thread; call it in place of the apply calls. Returns how many
+ * real-time thread (esc_proto_keep_edt() is); call it in place of the apply
+ * calls. Returns how many
  * ESCs answered (0 when not bidirectional: there are no answers to read),
  * or -1 as esc_proto_command(). An ESC without EDT does not answer and keeps
  * sending eRPM alone.
  */
 #define ESC_EDT_ANSWER_MS  100
 int esc_proto_edt(EscProtoCtx *ctx, bool on);
+
+/*
+ * Bidirectional DShot only. Keep EDT on in every ESC that has it, from the
+ * apply/arm/stop calls themselves: EDT for a real-time loop, which cannot
+ * sleep through esc_proto_edt(). An ESC gets a run of EDT on when all of
+ *   - the frames asked for have been stop only, for ESC_EDT_QUIET_MS,
+ *   - it has answered without a break of ESC_EDT_SILENT_MS for
+ *     ESC_EDT_SETTLE_MS, the last eRPM 0 (motor stopped),
+ *   - it has sent no EDT frame for ESC_EDT_LOST_MS.
+ * The run is esc_proto_edt()'s: command 13 ten times, at least 1 ms apart,
+ * in place of stop frames. The calls in between, and for 1 ms after, return
+ * 2 and send nothing: about 10 ms in all. A frame with throttle in it ends
+ * the run and goes out at once, as it would have; esc_proto_command() ends
+ * it too, and the quiet time starts over after either. An ESC that leaves a
+ * run unanswered gets the next ESC_EDT_RETRY_MS later, then twice that, up
+ * to ESC_EDT_TRIES runs, then none until it has been silent for
+ * ESC_EDT_SILENT_MS (powered off, say) and answers again: EDT comes back
+ * after an ESC power cycle by itself, at the first stop. Off by default.
+ * esc_proto_edt(ctx, false) lasts only until the next run: turn this off
+ * first. No syscalls. Returns 0, or -1 (not bidirectional DShot).
+ */
+#define ESC_EDT_QUIET_MS   1000
+#define ESC_EDT_SILENT_MS   500
+#define ESC_EDT_SETTLE_MS  1000
+#define ESC_EDT_LOST_MS    2000
+#define ESC_EDT_RETRY_MS   1000
+#define ESC_EDT_TRIES         5
+int esc_proto_keep_edt(EscProtoCtx *ctx, bool on);
 
 int esc_proto_min_value(const EscProtoCtx *ctx);
 int esc_proto_max_value(const EscProtoCtx *ctx);
@@ -237,6 +270,8 @@ typedef struct {
     uint32_t wait_max_ns;    /* the longest of those waits */
     uint32_t early_turns;    /* bidirectional: cycles that turned the pins around
                                 with the SMI still sending (DshotInfo.early_turns) */
+    uint32_t edt_runs;       /* esc_proto_keep_edt: runs of EDT on sent in full */
+    uint32_t edt_held;       /* esc_proto_keep_edt: sends held back for them (returned 2) */
 } EscProtoStats;
 
 /* Counters since init. Same thread as set/apply/arm/stop. */
@@ -249,15 +284,19 @@ void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out);
 #define ESC_EDT_STATUS_ERROR       0x20
 #define ESC_EDT_STATUS_MAX_STRESS  0x0F    /* the highest stress, 0-15 */
 
-/* Extended DShot Telemetry (EDT, esc_proto_edt) values are the last the ESC
- * sent, -1 until it has sent one. Which of them come, and how often, is the
- * firmware's choice: in their current sources Bluejay sends stress, status,
- * temperature and its debug values, AM32 current, voltage and temperature. */
+/* Extended DShot Telemetry (EDT: esc_proto_edt, esc_proto_keep_edt) values
+ * are the last the ESC sent, -1 until it has sent one. Which of them come,
+ * and how often, is the firmware's choice: in their current sources Bluejay
+ * sends stress, status, temperature and its debug values, AM32 current,
+ * voltage and temperature. An ESC forgets EDT at power-off without a word:
+ * edt_age_frames tells how fresh the values are. */
 typedef struct {
     bool     valid;          /* an eRPM reply has arrived */
     uint32_t erpm;           /* electrical rpm of the last eRPM reply, 0 = stopped */
     uint32_t age_frames;     /* frames read back since that reply */
-    bool     edt;            /* EDT frames are arriving (until the ESC answers EDT off) */
+    bool     edt;            /* EDT frames have arrived, and no answer to EDT off since */
+    uint32_t edt_age_frames; /* frames read back since the last EDT frame (since init
+                                before the first) */
     int      temperature_c;  /* EDT, deg C */
     int      voltage_cv;     /* EDT, 0.01 V (0.25 V steps) */
     int      current_a;      /* EDT, A */

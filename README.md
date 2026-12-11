@@ -154,10 +154,11 @@ time.
 - **Nothing repeats on its own.** Every `apply`/`arm`/`stop`/`command`
   puts exactly one frame on the wire, so the caller keeps calling at its
   control rate, also while idle. Analog frames start at least a frame
-  period apart (above).
+  period apart (above). With `esc_proto_keep_edt()` on, a stop frame now
+  and then gives way to a DShot command, or to none ([below](#dshot-commands-and-edt)).
 - **A skipped frame returns 1.** `esc_proto_apply()` returns 1 when the
   previous frame was still going out or, analog, began less than the frame
-  period ago.
+  period ago, and 2 when it held the frame back for a run of EDT on.
 - **A value out of range is clamped.** `esc_proto_set()` and `set_all()`
   take 0 (stop) or a value within min..max. Any other goes in as the nearer
   end and the call returns 1, so a motor never keeps an older value;
@@ -169,9 +170,9 @@ time.
   the program ends, also by a crash or a kill. Another program's init fails
   meanwhile and names the holder's PID, even while the holder sends
   nothing.
-- **Real-time calls.** `set`, `set_all`, `apply`, `arm`, `stop` and
-  `command` make no syscalls. `init`, `deinit` and `edt` do, and `deinit`
-  and `edt` sleep.
+- **Real-time calls.** `set`, `set_all`, `apply`, `arm`, `stop`,
+  `command` and `keep_edt` make no syscalls. `init`, `deinit` and `edt` do,
+  and `deinit` and `edt` sleep.
 - **Settings go before init**: `esc_proto_set_dry_run()`,
   `set_dma_channel()`, `set_sample_ns()`, `set_frame_period_ns()`,
   `set_bidir()`, `set_wait_us()`.
@@ -268,18 +269,40 @@ have armed on stop frames (Betaflight streams them for 3 s first), and after
 every power-up: ESCs forget EDT at power-off. `esc_proto_edt(ctx, false)`
 turns it off (command 14).
 
+`esc_proto_edt()` sleeps, so a real-time loop keeps EDT on with
+`esc_proto_keep_edt(ctx, true)` instead and goes on calling `apply` (or
+`stop`) at its rate. Once the frames asked for have been stop only for a
+second, an ESC that has answered for a second with its motor stopped (eRPM
+0) and sent no EDT frame for 2 s gets the same run in place of stop frames:
+command 13 ten times, at least 1 ms apart. The calls in between, and for
+1 ms after, send nothing and return 2, about 10 ms in all, as nothing may
+come between the commands. The first frame with throttle ends the run and
+goes out at once. An ESC that leaves a run unanswered gets another 1, 2, 4
+and 8 s later, then none until it has been silent for half a second
+(powered off) and answers again. So EDT comes on at the first stop after
+the ESCs power up, and back after an ESC power cycle, with nothing for the
+loop to do. `EscProtoStats.edt_runs` and `edt_held` count the runs and the
+calls held back. `esc_proto_edt(ctx, false)` lasts only until the next run:
+turn keeping off first.
+
 Some replies then carry EDT in place of eRPM, and `esc_proto_telemetry()`
 gives the last value of each kind: temperature, voltage, current, stress,
-status and two debug values, -1 until the ESC has sent one. Which kinds
+status and two debug values, -1 until the ESC has sent one, and
+`edt_age_frames`, the frames read back since the last EDT frame: an ESC
+forgets EDT at power-off without a word. Which kinds
 come, and how often, is the firmware's choice: in their current sources
 Bluejay sends stress, status, temperature and its debug values, AM32
 current, voltage and temperature. A status frame reports an alert, warning
 or error (in Bluejay a demag, desync or stall) once, so
 `status_alerts`, `status_warnings` and `status_errors` count them.
 
-Not yet tried on a real ESC: the command frames were read back on a Pi 4,
-plain and bidirectional, and the EDT handling was checked against simulated
-replies.
+Tried on Bluejay, four ESCs on a Pi Zero 2 W at DShot600 and DShot300
+(2026-12-11): `esc_proto_edt()` turned EDT on and off in all four, each
+answering within 10-12 ms of the first command frame, and temperature,
+stress and status came in. `esc_proto_keep_edt()` has been checked against
+simulated ESCs only: power cycles, late arming, ESCs without EDT, throttle
+or a command in the middle of a run, beeps, callers quicker than a cycle
+and as slow as 500 Hz.
 
 ---
 
@@ -294,6 +317,7 @@ sudo ./esc_test -p all -l 12 13             # 2. nothing attached to GPIO 12/13:
 sudo ./esc_test -p all -k 12 13             # 3. analog pulses timed on the SMI itself, no pins
 sudo ./esc_test -p oneshot125 -t 150 12     # 4. ESC on GPIO 12, propellers off: 150 µs after 3 s of stop
 sudo ./esc_test -p dshot600 -b -e 12        # 5. ESC on GPIO 12, motor stopped: eRPM and EDT once a second
+sudo ./esc_test -p dshot600 -b -E 12        # 6. the same, EDT kept on from the apply calls
 ```
 
 Step 2 on a Pi 4:
@@ -333,6 +357,7 @@ sudo ./esc_test [options] <gpio> [<gpio> ...]
 | `-c <ch>` | DMA channel | 10 |
 | `-b` | bidirectional DShot: eRPM and answer rate once a second | off |
 | `-e` | with `-b`: EDT on after the stop time, its values once a second | off |
+| `-E` | with `-b`: EDT kept on from the apply calls (`esc_proto_keep_edt`), its values once a second | off |
 | `-w <us>` | with `-b`: wait for the cycle before rather than skip | 0 |
 | `-l` | loopback check, then exit | off |
 | `-k` | analog timing check, then exit (implies `-y`) | off |
