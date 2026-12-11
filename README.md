@@ -40,9 +40,10 @@ opens it.
 - **Board**: BCM2835, BCM2836, BCM2837 or BCM2711 (Pi 1/Zero, Pi 2,
   Pi 3/Zero 2 W, Pi 4). Not the Pi 5: it has no SMI.
 - **Checked on**: Pi 4 (pins read back for every protocol, DShot1200
-  excepted) and Zero 2 W (dry run, analog timing). No ESC has run on this
-  library yet; its DShot is pi-dshot's, which has run ESCs with
-  bidirectional DShot300 and DShot600.
+  excepted) and Zero 2 W (pins on a scope, and real ESCs). On the Zero 2 W
+  (2026-12-11), four BLHeli_S ESCs armed and spun on every protocol here
+  but DShot1200, and four Bluejay ESCs on DShot300 and DShot600, plain and
+  bidirectional, with eRPM and EDT.
 - **Root**, for `/dev/mem`.
 - **`dtoverlay=smi` off.** With it the kernel driver owns the SMI block and
   init refuses to run.
@@ -243,9 +244,9 @@ send to the end of the reply window, is about 100 µs at DShot600
 for it with `esc_proto_set_wait_us()`.
 
 The library takes the last 64 KB of `/dev/dma_buffer`
-(`0x0F0000`-`0x100000`), as pi-dshot did; pi-lib keeps to the rest. Init
-refuses a DMA channel that is running, and on the BCM2711 channels 11-14
-(DMA4 engines).
+(`0x0F0000`-`0x100000`); pi-lib keeps to the rest. Init refuses a DMA
+channel that is running, and on the BCM2711 channels 11-14 (DMA4
+engines).
 
 ---
 
@@ -305,10 +306,15 @@ and no stall.
 Tried on Bluejay, four ESCs on a Pi Zero 2 W at DShot600 and DShot300
 (2026-12-11): `esc_proto_edt()` turned EDT on and off in all four, each
 answering within 10-12 ms of the first command frame, and temperature,
-stress and status came in. `esc_proto_keep_edt()` has been checked against
-simulated ESCs only: power cycles, late arming, ESCs without EDT, throttle
-or a command in the middle of a run, beeps, callers quicker than a cycle
-and as slow as 500 Hz.
+stress and status came in. The same day `esc_proto_keep_edt()` kept EDT on
+for them in a quadcopter's flight loop, bidirectional DShot600 at 8 kHz. It
+turned EDT on after every start, before the first arming, and again after
+every disarm, when Bluejay drops EDT as its motor stops: the values were
+back 10 ms to 1 s after the library saw them lost. EDT never lapsed while
+armed, through a flight of nearly three minutes. Power cycles, late arming,
+ESCs without EDT, throttle or a command in the middle of a run, beeps, and
+callers quicker than a cycle or as slow as 500 Hz have been checked against
+simulated ESCs.
 
 ---
 
