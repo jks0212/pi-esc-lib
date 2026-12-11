@@ -64,7 +64,7 @@ opens it.
 | `dshot_telem.c/h` | bidirectional DShot: inverted frame, reply decoding |
 | `esc_test.c` | bench tool for every protocol |
 | `dshot_telem_test.c` | host test of the reply decoder (no hardware) |
-| `examples/quad_example.c` | four motors driven from a control loop |
+| `examples/*.c` | one short program per protocol and per DShot feature ([Examples](#examples)) |
 
 ---
 
@@ -178,57 +178,81 @@ time.
   `set_dma_channel()`, `set_sample_ns()`, `set_frame_period_ns()`,
   `set_bidir()`, `set_wait_us()`.
 
-### Example: four motors in a control loop
+### Examples
 
-Condensed from `examples/quad_example.c`; `mixer()` stands for the flight
-controller's mixer, 0..1 per motor.
+`examples/` has one short program for each protocol and for each DShot
+feature. All drive four motors on GPIO 17, 12, 23 and 13 (`GPIO[]`), arm
+the ESCs on 3 s of stop and, where the motors turn, run them at 5 % of the
+range for a few seconds: take the propellers off.
+
+| File | What it shows |
+|---|---|
+| `pwm.c` | PWM: 1000-2000 µs, 400 frames a second |
+| `pwm_50hz.c` | an ESC that wants 50 Hz, from a 1 kHz loop: `esc_proto_set_frame_period_ns()` |
+| `oneshot125.c` | OneShot125: 125-250 µs, 2000 frames a second |
+| `oneshot42.c` | OneShot42: 41.7-83.3 µs, 4000 frames a second |
+| `multishot.c` | MultiShot: 5-25 µs, 4000 frames a second |
+| `dshot150.c` | DShot150: throttle 48-2047, 2000 frames a second |
+| `dshot300.c` | DShot300: throttle 48-2047, 4000 frames a second |
+| `dshot600.c` | DShot600: throttle 48-2047, 4000 frames a second |
+| `dshot1200.c` | DShot1200: throttle 48-2047, 4000 frames a second |
+| `dshot_bidir.c` | bidirectional DShot: each motor's rpm from its replies |
+| `dshot_command.c` | DShot commands: the motors beep one after another, to tell which is which |
+| `dshot_edt.c` | EDT turned on once (`esc_proto_edt()`): temperature, stress and status |
+| `dshot_keep_edt.c` | EDT kept on from a control loop (`esc_proto_keep_edt()`), back by itself after the motors stop |
+
+```
+make examples
+sudo ./examples/bin/dshot600
+```
+
+Built with `make clean && make NO_DRIVE=1 examples` they run dry: the SMI
+runs, the pins are not switched.
+
+Each protocol's example is `dshot600.c` with its own protocol, rate and
+range:
 
 ```c
-#include "esc.h"
+#define LOOP_HZ 4000        /* frames a second */
 
-#define N_MOTORS  4
-#define LOOP_HZ   2000
-
-static const int MOTOR_GPIO[N_MOTORS] = { 17, 12, 23, 13 };   /* GPIO 8-25 */
+/* Motors 1-4: any of GPIO 8-25. */
+static const int GPIO[] = { 17, 12, 23, 13 };
 
 int main(void)
 {
-    signal(SIGINT, on_signal);
-    mlockall(MCL_CURRENT | MCL_FUTURE);
-    struct sched_param sp = { .sched_priority = 80 };
-    sched_setscheduler(0, SCHED_FIFO, &sp);
+    EscProtoCtx *esc = esc_proto_init(ESC_PROTO_DSHOT600, GPIO, 4);
+    if (!esc) return 1;                     /* init has printed why */
 
-    /* 1. Init: maps the registers, self-tests the SMI, sends one stop. */
-    EscProtoCtx *esc = esc_proto_init(ESC_PROTO_ONESHOT125, MOTOR_GPIO, N_MOTORS);
-    if (!esc) return 1;
-    const int lo = esc_proto_min_value(esc), hi = esc_proto_max_value(esc);
+    /* DShot throttle, 48-2047, and 0 for stop. */
+    int lo = esc_proto_min_value(esc), hi = esc_proto_max_value(esc);
+    int slow = lo + (hi - lo) / 20;         /* 5 % */
 
-    const long period_ns = 1000000000L / LOOP_HZ;
-    struct timespec next;
-    clock_gettime(CLOCK_MONOTONIC, &next);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
 
-    for (long tick = 0; !s_stop; tick++) {
-        if (tick < 3 * LOOP_HZ) {
-            esc_proto_arm(esc);                     /* 2. 3 s of stop: the ESC arms */
-        } else {
-            for (int m = 0; m < N_MOTORS; m++)      /* 3. one frame per tick */
-                esc_proto_set(esc, MOTOR_GPIO[m], lo + (int)(mixer(m) * (hi - lo)));
-            esc_proto_apply(esc);
-        }
-        timespec_add_ns(&next, period_ns);
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+    /* 3 s of stop: the ESCs arm. */
+    for (int i = 0; i < 3 * LOOP_HZ; i++) {
+        esc_proto_arm(esc);
+        sleep_tick(&t);                     /* until the next 1/LOOP_HZ */
     }
 
-    esc_proto_deinit(esc);                          /* 4. stop for 50 ms, pins low */
+    /* 2 s at 5 %: set the values (esc_proto_set() for one motor), then
+     * one frame a tick. */
+    esc_proto_set_all(esc, slow);
+    for (int i = 0; i < 2 * LOOP_HZ; i++) {
+        esc_proto_apply(esc);
+        sleep_tick(&t);
+    }
+
+    /* 50 ms of stop, then the pins go low. */
+    esc_proto_deinit(esc);
     return 0;
 }
 ```
 
-```
-make example
-sudo ./quad_example -p oneshot125 -y -d 5    # dry run: the SMI runs, the pins are not switched
-sudo ./quad_example -p oneshot125 -f 0.05    # propellers off: 5 % after arming, Ctrl-C stops
-```
+A flight controller sends its frames the same way, one every tick, idle or
+not, from a thread with its memory locked (`mlockall`) at real-time
+priority (`SCHED_FIFO`).
 
 ---
 
