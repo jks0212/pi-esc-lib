@@ -79,35 +79,46 @@ uint32_t dshot_telem_levels(uint32_t gcr20)
     return out;
 }
 
-int dshot_telem_decode_gcr(uint32_t gcr20, DshotTelem *out)
+/* The four groups looked up at once: a code that is not GCR has bit 7 set
+ * in its entry, a nibble never. */
+static inline int s_decode_gcr(uint32_t gcr20, DshotTelem *out)
 {
-    uint16_t word = 0;
-    for (int i = 0; i < 4; i++) {
-        uint8_t nib = s_gcr_dec[(gcr20 >> (5 * i)) & 0x1F];
-        if (nib == 0xFF) return DSHOT_TELEM_BAD_GCR;
-        word |= (uint16_t)nib << (4 * i);
-    }
+    uint32_t n0 = s_gcr_dec[gcr20 & 0x1F];
+    uint32_t n1 = s_gcr_dec[(gcr20 >> 5) & 0x1F];
+    uint32_t n2 = s_gcr_dec[(gcr20 >> 10) & 0x1F];
+    uint32_t n3 = s_gcr_dec[(gcr20 >> 15) & 0x1F];
+    if ((n0 | n1 | n2 | n3) & 0x80) return DSHOT_TELEM_BAD_GCR;
+    uint32_t word = n0 | (n1 << 4) | (n2 << 8) | (n3 << 12);
 
-    uint16_t sum = (uint16_t)(word ^ (word >> 8));
+    uint32_t sum = word ^ (word >> 8);
     sum ^= sum >> 4;
     if ((sum & 0xF) != 0xF) return DSHOT_TELEM_BAD_CRC;
+    if (!out) return DSHOT_TELEM_OK;
 
-    uint16_t d = word >> 4;
-    DshotTelem t = { 0 };
-    t.data12 = d;
+    uint32_t d = word >> 4;
+    out->data12    = (uint16_t)d;
+    out->period_us = 0;
+    out->erpm      = 0;
     if ((d & 0x100) == 0 && (d >> 9) != 0) {
-        t.kind      = DSHOT_TELEM_EDT;
-        t.edt_type  = d >> 8;
-        t.edt_value = d & 0xFF;
+        out->kind      = DSHOT_TELEM_EDT;
+        out->edt_type  = (int)(d >> 8);
+        out->edt_value = (int)(d & 0xFF);
     } else {
-        t.kind = DSHOT_TELEM_ERPM;
+        out->kind      = DSHOT_TELEM_ERPM;
+        out->edt_type  = 0;
+        out->edt_value = 0;
         if (d != 0xFFF) {
-            t.period_us = (uint32_t)(d & 0x1FF) << (d >> 9);
-            if (t.period_us) t.erpm = 60000000u / t.period_us;
+            uint32_t period = (d & 0x1FF) << (d >> 9);
+            out->period_us = period;
+            if (period) out->erpm = 60000000u / period;
         }
     }
-    if (out) *out = t;
     return DSHOT_TELEM_OK;
+}
+
+int dshot_telem_decode_gcr(uint32_t gcr20, DshotTelem *out)
+{
+    return s_decode_gcr(gcr20, out);
 }
 
 /* The ESC clock runs a few percent off, and over a 3-bit run that can round
@@ -161,20 +172,47 @@ int dshot_telem_decode_timed(const DshotTelemTiming *t, int first_level,
      * started high, change[1] if it started low. */
     int k0 = first_level ? 0 : 1;
     if (k0 >= n_change) return DSHOT_TELEM_NO_REPLY;
+    const uint16_t *edge = &change[k0];
+    const int       left = n_change - k0;
 
     /* Edges inside one reply: 21 bits and the edge back to idle, with room
-     * for an ESC clock a few percent slow. */
-    int end = change[k0] + t->span;
-    int k1  = k0;
-    while (k1 < n_change && change[k1] < end) k1++;
-    int n_edge = k1 - k0;
+     * for an ESC clock a few percent slow. The same pass reads the runs at
+     * the nominal bit time, the guess that is nearly always right.
+     *  - A gap of DSHOT_TELEM_GAP_MAX or more is 31 bits at every guess,
+     *    more than a reply holds: no guess can take it.
+     *  - Every run is at least a bit, so too many bits at the end means too
+     *    many on the way, where s_pattern() stops. */
+    const int      end  = edge[0] + t->span;
+    const uint8_t *len0 = t->len[0];
+    uint32_t v    = 0;
+    int      bits = 0;
+    int      n_edge = 0;
+    if (edge[0] < end) {
+        int prev = edge[0];
+        for (n_edge = 1; n_edge < left; n_edge++) {
+            int at = edge[n_edge];
+            if (at >= end) break;
+            int gap = at - prev;
+            prev = at;
+            if (gap >= DSHOT_TELEM_GAP_MAX) return DSHOT_TELEM_BAD_LENGTH;
+            int len = len0[gap];
+            bits += len;
+            v = (v << len) | (1u << (len - 1));
+        }
+    }
     if (n_edge < 2 || n_edge > DSHOT_TELEM_BITS + 2) return DSHOT_TELEM_BAD_LENGTH;
 
     int rc = DSHOT_TELEM_BAD_LENGTH;
-    for (int g = 0; g < DSHOT_TELEM_GUESSES; g++) {
-        uint32_t v = s_pattern(&change[k0], n_edge, t->len[g]);
+    if (bits <= DSHOT_TELEM_BITS) {
+        int rest = DSHOT_TELEM_BITS - bits;
+        if (rest > 0) v = (v << rest) | (1u << (rest - 1));
+        rc = s_decode_gcr(v & 0xFFFFFu, out);
+        if (rc == DSHOT_TELEM_OK) return rc;
+    }
+    for (int g = 1; g < DSHOT_TELEM_GUESSES; g++) {
+        v = s_pattern(edge, n_edge, t->len[g]);
         if (!v) { rc = DSHOT_TELEM_BAD_LENGTH; continue; }
-        rc = dshot_telem_decode_gcr(v & 0xFFFFFu, out);
+        rc = s_decode_gcr(v & 0xFFFFFu, out);
         if (rc == DSHOT_TELEM_OK) return rc;
     }
     return rc;

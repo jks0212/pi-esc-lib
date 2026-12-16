@@ -551,43 +551,73 @@ static int s_dma_collect(uint8_t level[][DSHOT_REPLY_MAX])
     return s_reply_words * spw;
 }
 
-/* The same window as level changes: one pass over the samples, and only
- * the few that differ from the one before are looked at per motor. */
-static inline void s_add_edge(DshotReplyEdges *e, uint32_t changed, int idx)
+/* The same window as level changes. At width 16 four samples are taken at
+ * a time, as one 64-bit chunk: the chunk moved up by a sample, with the
+ * last sample of the chunk before moved in under it, puts every sample next
+ * to the one before it, so one XOR finds all changes in the chunk. Most
+ * chunks have none and cost a few instructions; only the pins that changed
+ * are visited. changed has a bit per pin and sample: bit 16 k + b is pin b
+ * at sample idx + k. */
+static inline void s_add_edges(DshotReplyEdges *e, uint64_t changed, int idx)
 {
-    while (changed) {
-        int m = s_motor_of_bit[__builtin_ctz(changed)];
+    do {
+        int p = __builtin_ctzll(changed);
+        int m = s_motor_of_bit[p & 15];
         changed &= changed - 1;
         if (e->n_edges[m] < DSHOT_REPLY_EDGES_MAX)
-            e->edge[m][e->n_edges[m]++] = (uint16_t)idx;
+            e->edge[m][e->n_edges[m]++] = (uint16_t)(idx + (p >> 4));
         else
             e->overflow[m] = true;
-    }
+    } while (changed);
 }
 
-/* 16-bit width, two samples per word (pins up to GPIO 23): both samples of
- * a word are compared at once, and only the pins that changed are visited. */
+/* Words i and i + 1: samples 2i to 2i + 3, the first in the low bits. */
+static inline uint64_t s_chunk(const uint32_t *rx)
+{
+    return (uint64_t)rx[0] | ((uint64_t)rx[1] << 32);
+}
+
+/* 16-bit width, two samples per word (pins up to GPIO 23). The window has
+ * at least 16 words (s_configure_reply). */
 static int s_collect_edges_16(const uint32_t *rx, DshotReplyEdges *e)
 {
-    const uint32_t all   = s_all_bits;
-    const uint32_t lanes = all | (all << 16);
-    uint32_t prev = rx[0] >> 16;               /* sample 1; sample 0 is not the line */
-    for (int m = 0; m < s_count; m++) {
-        e->first_level[m] = (prev & s_pin_bit[m]) ? 1 : 0;
-        e->n_edges[m]     = 0;
-        e->overflow[m]    = false;
+    const uint64_t all   = s_all_bits;
+    const uint64_t lanes = all | (all << 16) | (all << 32) | (all << 48);
+    const int      n     = s_reply_words;
+    const uint32_t first = rx[0] >> 16;        /* sample 1; sample 0 is not the line */
+    for (int m = 0; m < s_count; m++)
+        e->first_level[m] = (first & s_pin_bit[m]) ? 1 : 0;
+    memset(e->n_edges, 0, sizeof(e->n_edges));
+    memset(e->overflow, 0, sizeof(e->overflow));
+
+    /* Samples 0-3: only 2 and 3 have a sample of the line before them. */
+    uint64_t prev = s_chunk(rx);
+    uint64_t d = (prev ^ (prev << 16)) & lanes & ~0xFFFFFFFFull;
+    if (d) s_add_edges(e, d, 0);
+
+    int i = 2;
+    for (; i + 3 < n; i += 4) {                 /* eight samples a turn */
+        uint64_t x0 = s_chunk(&rx[i]);
+        uint64_t x1 = s_chunk(&rx[i + 2]);
+        uint64_t d0 = x0 ^ ((x0 << 16) | (prev >> 48));
+        uint64_t d1 = x1 ^ ((x1 << 16) | (x0 >> 48));
+        prev = x1;
+        if (((d0 | d1) & lanes) == 0) continue;
+        if (d0 & lanes) s_add_edges(e, d0 & lanes, 2 * i);
+        if (d1 & lanes) s_add_edges(e, d1 & lanes, 2 * i + 4);
     }
-    for (int i = 1; i < s_reply_words; i++) {
-        uint32_t w = rx[i];
-        if (((w ^ (prev | (prev << 16))) & lanes) == 0) continue;
-        uint32_t s0 = w & 0xFFFFu, s1 = w >> 16;
-        uint32_t d0 = (s0 ^ prev) & all;
-        uint32_t d1 = (s1 ^ s0) & all;
-        prev = s1;
-        if (d0) s_add_edge(e, d0, 2 * i);
-        if (d1) s_add_edge(e, d1, 2 * i + 1);
+    for (; i + 1 < n; i += 2) {
+        uint64_t x = s_chunk(&rx[i]);
+        d = (x ^ ((x << 16) | (prev >> 48))) & lanes;
+        prev = x;
+        if (d) s_add_edges(e, d, 2 * i);
     }
-    e->n_samples = s_reply_words * 2;
+    if (i < n) {                                /* an odd last word */
+        uint64_t x = rx[i];
+        d = (x ^ ((x << 16) | (prev >> 48))) & lanes & 0xFFFFFFFFull;
+        if (d) s_add_edges(e, d, 2 * i);
+    }
+    e->n_samples = n * 2;
     return e->n_samples;
 }
 

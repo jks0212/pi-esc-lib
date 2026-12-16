@@ -137,7 +137,8 @@ int dshot_telem_decode_edges(int first_level, const uint16_t *change, int n_chan
  * For decoding every frame: everything that depends only on the sample and
  * bit times, worked out once (dshot_telem_timing), then
  * dshot_telem_decode_timed() per reply. Same results as decode_edges, at
- * about half the cost.
+ * about a tenth of the cost: working the timing out is most of what
+ * decode_edges spends.
  */
 #define DSHOT_TELEM_GUESSES  5     /* ESC clock guesses: nominal, +-3 %, +-5 % */
 #define DSHOT_TELEM_GAP_MAX  64    /* longest gap between edges, in samples, looked up */
