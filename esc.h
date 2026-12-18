@@ -263,6 +263,13 @@ void esc_proto_set_wait_us(int us);
  * drive again after the reply window. 0 when not bidirectional. */
 uint32_t esc_proto_cycle_ns(const EscProtoCtx *ctx);
 
+/* Bidirectional: decode the replies to the last frame now, rather than in
+ * the next apply/arm/stop, so that esc_proto_telemetry() has them early and
+ * the next send does less. Nothing to do (no reply waiting, cycle still
+ * running, not bidirectional) is fine: the send takes them as before.
+ * Same thread as set/apply/arm/stop. */
+void esc_proto_take_replies(EscProtoCtx *ctx);
+
 typedef struct {
     uint32_t sent;           /* frames put on the wire */
     uint32_t skipped;        /* frames skipped, the one before still running

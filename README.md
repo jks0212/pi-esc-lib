@@ -187,6 +187,9 @@ if (tl.valid)
   it depends on the firmware.
 - `tl.age_frames` counts the frames since the last reply, `tl.replies`,
   `tl.missing` and `tl.bad` the answers.
+- `esc_proto_take_replies(esc)` decodes the replies once the cycle is over,
+  before the next send: the telemetry is that much newer, and the send does
+  less. A reply not in yet is left for the send.
 
 ## DShot commands
 

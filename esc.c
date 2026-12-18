@@ -491,6 +491,11 @@ int esc_proto_set_all(EscProtoCtx *ctx, int value)
     return rc;
 }
 
+void esc_proto_take_replies(EscProtoCtx *ctx)
+{
+    if (ctx && ctx->proto->digital && ctx->bidir) s_take_replies(ctx);
+}
+
 int esc_proto_apply(EscProtoCtx *ctx)
 {
     if (!ctx) return -1;
