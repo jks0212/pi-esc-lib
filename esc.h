@@ -242,6 +242,14 @@ void esc_proto_set_sample_ns(double ns);
  * with one set for DShot. */
 void esc_proto_set_frame_period_ns(uint32_t ns);
 
+/* Call before esc_proto_init(). Analog: lets the longest pulse go past the
+ * protocol's by this part of its range, 0 to ESC_OVER_RANGE_MAX. 0.02 makes
+ * PWM 1000000-2020000 ns and MultiShot 5000-25400 ns: ESCs that can be
+ * calibrated to a full throttle past 2000 us need it. esc_proto_max_value()
+ * and the default frame period follow. No effect on DShot. 0 = the default. */
+#define ESC_OVER_RANGE_MAX  0.05
+void esc_proto_set_over_range(double frac);
+
 /* Frames skipped because the previous one was still going out (analog: or
  * started less than the frame period ago). */
 unsigned esc_proto_skipped(const EscProtoCtx *ctx);

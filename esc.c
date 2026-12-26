@@ -82,6 +82,7 @@ static const EscProtoInfo PROTO_TABLE[ESC_PROTO_COUNT] = {
 
 struct EscProtoCtx {
     const EscProtoInfo *proto;
+    int                 max;            /* proto->max, or past it (esc_proto_set_over_range) */
     int                 gpios[ESC_MAX_MOTORS];
     int                 current[ESC_MAX_MOTORS];
     int                 count;
@@ -107,6 +108,7 @@ static int          s_wait_ns     = 0;
 static int          s_dma_channel = 0;
 static double       s_sample_ns   = 0.0;
 static uint32_t     s_period_ns   = 0;
+static double       s_over_range  = 0.0;
 static EscProtoCtx *s_active      = NULL;
 
 /* Decode the replies to the frame before this one. */
@@ -345,8 +347,8 @@ static int find_motor(const EscProtoCtx *ctx, int gpio)
 static int s_clamp(EscProtoCtx *ctx, int *value)
 {
     const int v = *value;
-    if (v == 0 || (v >= ctx->proto->min && v <= ctx->proto->max)) return 0;
-    *value = v < ctx->proto->min ? ctx->proto->min : ctx->proto->max;
+    if (v == 0 || (v >= ctx->proto->min && v <= ctx->max)) return 0;
+    *value = v < ctx->proto->min ? ctx->proto->min : ctx->max;
     ctx->clamped++;
     return 1;
 }
@@ -356,6 +358,11 @@ void esc_proto_set_bidir(bool on)         { s_bidir = on; }
 void esc_proto_set_dma_channel(int ch)    { s_dma_channel = ch; }
 void esc_proto_set_sample_ns(double ns)   { s_sample_ns = (ns > 0) ? ns : 0.0; }
 void esc_proto_set_frame_period_ns(uint32_t ns) { s_period_ns = ns; }
+
+void esc_proto_set_over_range(double frac)
+{
+    s_over_range = frac > 0.0 ? (frac < ESC_OVER_RANGE_MAX ? frac : ESC_OVER_RANGE_MAX) : 0.0;
+}
 
 void esc_proto_set_wait_us(int us)
 {
@@ -396,7 +403,7 @@ static int s_init_analog(EscProtoCtx *ctx)
         return -1;
     }
     AnalogConfig cfg = { .sample_ns    = s_sample_ns > 0 ? s_sample_ns : ctx->proto->sample_ns,
-                         .max_width_ns = (uint32_t)ctx->proto->max,
+                         .max_width_ns = (uint32_t)ctx->max,
                          .period_ns    = s_period_ns,
                          .dry_run      = s_dry_run,
                          .dma_channel  = s_dma_channel };
@@ -405,8 +412,8 @@ static int s_init_analog(EscProtoCtx *ctx)
     analog_get_info(&info);
     double step_ns = info.sample_ps / 1000.0;
     printf("esc: %s %d-%d ns in %.3f ns steps (%.0f steps), frames %.2f us apart or more\n",
-           ctx->proto->name, ctx->proto->min, ctx->proto->max, step_ns,
-           (ctx->proto->max - ctx->proto->min) / step_ns, info.period_ns / 1000.0);
+           ctx->proto->name, ctx->proto->min, ctx->max, step_ns,
+           (ctx->max - ctx->proto->min) / step_ns, info.period_ns / 1000.0);
     return 0;
 }
 
@@ -430,6 +437,9 @@ EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
     if (!ctx) return NULL;
 
     ctx->proto = &PROTO_TABLE[proto];
+    ctx->max   = ctx->proto->max;
+    if (!ctx->proto->digital)
+        ctx->max += (int)((ctx->proto->max - ctx->proto->min) * s_over_range + 0.5);
     ctx->count = count;
     for (int i = 0; i < count; i++)
         ctx->gpios[i] = gpios[i];
@@ -592,7 +602,7 @@ int esc_proto_min_value(const EscProtoCtx *ctx)
 
 int esc_proto_max_value(const EscProtoCtx *ctx)
 {
-    return ctx ? ctx->proto->max : -1;
+    return ctx ? ctx->max : -1;
 }
 
 int esc_proto_motor_count(const EscProtoCtx *ctx)

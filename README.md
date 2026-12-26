@@ -107,6 +107,7 @@ The Pi 1, 2 and 3 are untested.
 esc_proto_set_bidir(false);         /* DShot, true: eRPM (and EDT) replies */
 esc_proto_set_wait_us(0);           /* bidirectional: µs to wait for the cycle before, not skip */
 esc_proto_set_frame_period_ns(0);   /* analog: least time between frame starts, 0 = longest pulse */
+esc_proto_set_over_range(0);        /* analog: 0.02 = pulses up to 2 % of the range past max (PWM 2020 us) */
 esc_proto_set_sample_ns(0);         /* analog: pulse-width step to aim for, 0 = the protocol's */
 esc_proto_set_dma_channel(0);       /* 0 = 10 */
 esc_proto_set_dry_run(false);       /* true: the SMI runs, the pins are left alone */
